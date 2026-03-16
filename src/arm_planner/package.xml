@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>arm_planner</name>
+  <version>0.1.0</version>
+  <description>Motion planning scripts for PincherX-100 arm (MoveIt 2)</description>
+  <maintainer email="sheng.wen@northeastern.edu">Sheng Wen</maintainer>
+  <license>BSD</license>
+
+  <depend>rclpy</depend>
+  <depend>moveit_msgs</depend>
+  <depend>control_msgs</depend>
+  <depend>geometry_msgs</depend>
+
+  <exec_depend>px100_planner</exec_depend>
+  <exec_depend>interbotix_xsarm_moveit</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

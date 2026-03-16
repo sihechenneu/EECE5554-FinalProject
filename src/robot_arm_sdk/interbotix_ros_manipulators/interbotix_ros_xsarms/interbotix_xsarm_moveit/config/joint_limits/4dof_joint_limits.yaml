@@ -10,29 +10,29 @@ joint_limits:
     has_velocity_limits: true
     max_velocity: 2.35
     has_acceleration_limits: true
-    max_acceleration: 5
+    max_acceleration: 5.0
   left_finger:
     has_velocity_limits: true
-    max_velocity: 1
+    max_velocity: 1.0
     has_acceleration_limits: true
     max_acceleration: 0.01
   right_finger:
     has_velocity_limits: true
-    max_velocity: 1
+    max_velocity: 1.0
     has_acceleration_limits: true
     max_acceleration: 0.01
   shoulder:
     has_velocity_limits: true
     max_velocity: 2.35
     has_acceleration_limits: true
-    max_acceleration: 5
+    max_acceleration: 5.0
   waist:
     has_velocity_limits: true
     max_velocity: 2.35
     has_acceleration_limits: true
-    max_acceleration: 5
+    max_acceleration: 5.0
   wrist_angle:
     has_velocity_limits: true
     max_velocity: 2.35
     has_acceleration_limits: true
-    max_acceleration: 5
+    max_acceleration: 5.0

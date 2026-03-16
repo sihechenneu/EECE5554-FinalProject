@@ -1,0 +1,23 @@
+/**:
+  ros__parameters:
+    # Top-level planning plugin configuration for MoveIt 2.
+    #
+    # Jazzy's move_group expects the `planning_plugin` parameter to be set
+    # explicitly; when it is missing, planning requests can return
+    # immediately without a plan, even if `planning_pipelines` and OMPL
+    # planner configs are present.  We therefore configure OMPL as the
+    # default planning plugin here and keep the rest of the OMPL-specific
+    # settings under the `ompl` namespace.
+    planning_plugin: ompl_interface/OMPLPlanner
+    ompl:
+      planning_plugins:
+        - ompl_interface/OMPLPlanner
+      request_adapters:
+        - default_planning_request_adapters/ResolveConstraintFrames
+        - default_planning_request_adapters/ValidateWorkspaceBounds
+        - default_planning_request_adapters/CheckStartStateBounds
+        - default_planning_request_adapters/CheckStartStateCollision
+      response_adapters:
+        - default_planning_response_adapters/AddTimeOptimalParameterization
+        - default_planning_response_adapters/ValidateSolution
+      start_state_max_bounds_error: 0.1

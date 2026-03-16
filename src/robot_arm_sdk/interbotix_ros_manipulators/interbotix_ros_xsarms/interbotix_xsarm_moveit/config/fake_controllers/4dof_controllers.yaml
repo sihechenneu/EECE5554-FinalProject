@@ -1,10 +1,16 @@
-controller_list:
-  - name: fake_interbotix_arm_controller
-    joints:
-      - waist
-      - shoulder
-      - elbow
-      - wrist_angle
-  - name: fake_interbotix_gripper_controller
-    joints:
-      - left_finger
+controller_names:
+  - fake_arm_controller
+  - fake_gripper_controller
+fake_arm_controller:
+  action_ns: follow_joint_trajectory
+  type: FollowJointTrajectory
+  joints:
+    - waist
+    - shoulder
+    - elbow
+    - wrist_angle
+fake_gripper_controller:
+  action_ns: follow_joint_trajectory
+  type: FollowJointTrajectory
+  joints:
+    - left_finger
