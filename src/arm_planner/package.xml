@@ -11,6 +11,8 @@
   <depend>moveit_msgs</depend>
   <depend>control_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>trajectory_msgs</depend>
+  <depend>builtin_interfaces</depend>
 
   <exec_depend>px100_planner</exec_depend>
   <exec_depend>interbotix_xsarm_moveit</exec_depend>

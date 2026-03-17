@@ -144,7 +144,11 @@ def launch_setup(context, *args, **kwargs):
         'publish_planning_scene': True,
         'publish_geometry_updates': True,
         'publish_state_updates': True,
-        'publish_transforms_updates': True,
+        # robot_state_publisher is the authoritative TF publisher; disabling
+        # this prevents move_group from emitting conflicting TF frames that
+        # fight the 50 Hz robot_state_publisher updates and collapse the RViz
+        # RobotModel animation.
+        'publish_transforms_updates': False,
     }
 
     # ── Sensors ───────────────────────────────────────────────────────────

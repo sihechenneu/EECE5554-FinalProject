@@ -17,6 +17,14 @@ This starts:
 - `fake_trajectory_controller` (FollowJointTrajectory action servers + 50 Hz joint_states publisher for RViz animation)
 - RViz2 with the MoveIt plugin
 
+## Build
+
+```bash
+cd /proj_ws
+colcon build --packages-select arm_planner --symlink-install --merge-install
+source install/setup.bash
+```
+
 ## Nodes
 
 ### `point_to_point`
@@ -68,33 +76,74 @@ ros2 run arm_planner point_to_point \
 
 RViz shows the arm animating through both moves. If A is the same as the arm's current pose, no visible motion occurs for that leg (expected).
 
-**Move to Sleep pose example:**
+---
+
+### `pick_and_place`
+
+Autonomous pick-and-place sequence simulating garbage retrieval and bin deposit.
+The arm starts from Home, reaches down to grasp an object near the ground, lifts it,
+rotates ≈150° to face a trash bag, deposits at bag-opening height, then returns Home.
+
+**Run:**
 
 ```bash
-ros2 run arm_planner point_to_point \
-    --ros-args -r __ns:=/px100 \
-    -p joint_target_a:="[0.0, 0.0, 0.0, 0.0]" \
-    -p joint_target_b:="[0.0, -1.88, 1.5, 0.8]"
+ros2 run arm_planner pick_and_place --ros-args -r __ns:=/px100
 ```
 
-## Build
+**Sequence:**
 
-```bash
-cd /proj_ws
-colcon build --packages-select arm_planner --symlink-install --merge-install
-source install/setup.bash
+| Step      | Action                              | vel / acc |
+|-----------|-------------------------------------|-----------|
+| Home      | Move to resting pose `[0,0,0,0]`    | 0.3       |
+| Open      | Open gripper                        | —         |
+| Reach     | Extend arm toward object            | 0.4       |
+| Lower     | Descend to near-ground grasp height | 0.2 / 0.2 |
+| Close     | Close gripper (grasp)               | —         |
+| Lift      | Rise with object                    | 0.4       |
+| Rotate    | Waist ≈ 150° toward trash bag       | 0.3       |
+| PlaceHigh | Align over bag opening              | 0.2 / 0.2 |
+| Release   | Open gripper (drop)                 | —         |
+| Home      | Return to resting pose              | 0.3       |
+
+The sequence aborts at the first failure; each step logs `OK` or `FAILED`.
+
+**Tuning waypoints** — edit the constants at the top of `pick_and_place.py`:
+
+```python
+REACH      = [ 0.00, -0.50,  0.50,  0.50]   # arm extended toward object
+LOWER      = [ 0.00, -1.00,  1.20,  0.80]   # gripper near ground
+ROTATE     = [ 2.62, -0.50,  0.50,  0.50]   # ≈150° waist rotation
+PLACE_HIGH = [ 2.62, -0.30,  0.30,  0.30]   # over bag opening
+OPEN  = 0.035   # left_finger open  (rad)
+CLOSE = 0.000   # left_finger closed (rad)
 ```
+
+---
+
+## Architecture
+
+```
+arm_planner nodes
+    │
+    ├─ MoveGroup action        ──►  /px100/move_action
+    │    (arm motion, OMPL/RRTConnect, collision-aware)
+    │
+    └─ FollowJointTrajectory   ──►  /px100/fake_gripper_controller/follow_joint_trajectory
+         (gripper open/close, direct — no planning needed for 1-DOF)
+```
+
+---
 
 ## Troubleshooting
 
 **No animation in RViz:**
 - Verify `fake_trajectory_controller` is running: `ros2 node list | grep fake`
 - Check joint states are updating: `ros2 topic echo /px100/joint_states`
-- If A equals the arm's current pose (e.g., both are HOME), no animation for that leg is expected
-- Use a larger target to make motion obvious (e.g., `joint_target_b:="[1.0, -0.8, 0.8, -0.5]"`)
+- In RViz Displays, add a **RobotModel** display: Description Source = Topic,
+  Description Topic = `/px100/robot_description`, Durability = Transient Local
 
 **Goal rejected / CONTROL_FAILED:**
-- Ensure MoveIt was launched with `px100_moveit.launch.py` (not the raw `xsarm_moveit.launch.py`) so the fake trajectory controller is running
+- Ensure MoveIt was launched with `px100_moveit.launch.py` (not the raw `xsarm_moveit.launch.py`)
 - Check the `move_group` terminal for error details
 
 **`install` directory layout error during build:**

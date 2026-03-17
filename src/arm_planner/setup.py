@@ -18,7 +18,8 @@ setup(
     license='BSD',
     entry_points={
         'console_scripts': [
-            'point_to_point = arm_planner.point_to_point:main',
+            'point_to_point  = arm_planner.point_to_point:main',
+            'pick_and_place  = arm_planner.pick_and_place:main',
         ],
     },
 )
