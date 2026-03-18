@@ -132,7 +132,7 @@ def generate_launch_description():
     # Responds to /explore/resume (Bool) published by the mission state machine
     # -------------------------------------------------------------------------
     explore_node = TimerAction(
-        period=15.0,
+        period=40.0,
         actions=[
             LogInfo(msg='[system] Starting frontier explorer (m-explore)...'),
             Node(
@@ -167,31 +167,81 @@ def generate_launch_description():
     )
 
     # -------------------------------------------------------------------------
-    # depthimage_to_laserscan — converts OAK-D stereo depth to a 2-D LaserScan
-    # that Nav2 uses to detect low obstacles (door thresholds, floor steps) which
-    # the 2-D LiDAR cannot see.  Published to /oakd/fake_scan.
-    # Started 5 s after the camera so the stereo topic is already live.
+    # Camera TF override — corrects the OAK-D position after physical relocation.
+    # Uses a static_transform_publisher to override shell_link → oakd_camera_bracket.
+    # Edit default values in camera_tf_override.launch.py to match measurements.
     # -------------------------------------------------------------------------
-    fake_scan_node = TimerAction(
+    camera_tf_override = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(_this_dir, 'camera_tf_override.launch.py')
+        ),
+    )
+
+    # -------------------------------------------------------------------------
+    # pointcloud_to_laserscan — slices OAK-D stereo point cloud at floor level
+    # to detect door thresholds/frames that the 2-D LiDAR cannot see.
+    # min_height / max_height target the door-frame band relative to the camera.
+    # Published to /camera_scan.  Started 5 s after the camera.
+    # -------------------------------------------------------------------------
+    camera_scan_node = TimerAction(
         period=50.0,
         actions=[
-            LogInfo(msg='[system] Starting depthimage_to_laserscan (door threshold detector)...'),
+            LogInfo(msg='[system] Starting pointcloud_to_laserscan (door threshold detector)...'),
             Node(
-                package='depthimage_to_laserscan',
-                executable='depthimage_to_laserscan_node',
-                name='depthimage_to_laserscan',
+                package='pointcloud_to_laserscan',
+                executable='pointcloud_to_laserscan_node',
+                name='pointcloud_to_laserscan',
                 output='screen',
                 remappings=[
-                    ('depth', '/oakd/stereo/image_raw'),
-                    ('depth_camera_info', '/oakd/stereo/camera_info'),
-                    ('scan', '/oakd/fake_scan'),
+                    ('cloud_in', '/oakd/stereo/points'),
+                    ('scan', '/camera_scan'),
                 ],
                 parameters=[{
-                    'scan_time': 0.1,       # 10 Hz matches the stereo FPS
-                    'scan_height': 20,      # sample 20 rows around image centre
-                    'range_min': 0.15,
-                    'range_max': 1.5,
-                    'output_frame': 'oakd_left_camera_frame',
+                    # Height band (m) relative to the camera optical frame.
+                    # Adjust these to slice exactly through the door-frame band.
+                    # Example: camera at 0.25 m above floor → frame at floor
+                    #   min_height ≈ -0.27  (just below floor relative to cam)
+                    #   max_height ≈ -0.22  (2-3 cm above floor relative to cam)
+                    'min_height': -0.27,
+                    'max_height': -0.22,
+                    'angle_min': -1.0472,   # -60 deg — OAK-D H-FOV is ~73°
+                    'angle_max':  1.0472,   #  60 deg
+                    'angle_increment': 0.0087,  # ~0.5° resolution
+                    'scan_time': 0.1,
+                    'range_min': 0.3,
+                    'range_max': 3.0,
+                    'target_frame': 'base_link',
+                    'use_inf': True,
+                }],
+            ),
+        ],
+    )
+
+    # -------------------------------------------------------------------------
+    # Scan merger — merges RPLidar /scan + camera /camera_scan into a single
+    # /merged_scan topic for SLAM and Nav2.  Custom node in the core package
+    # (replaces ira_laser_tools which is not available for Jazzy).
+    # Delayed 55 s so both scan sources are live.
+    # -------------------------------------------------------------------------
+    scan_merger_node = TimerAction(
+        period=55.0,
+        actions=[
+            LogInfo(msg='[system] Starting scan merger (LiDAR + camera → /merged_scan)...'),
+            Node(
+                package='core',
+                executable='scan_merger',
+                name='scan_merger',
+                output='screen',
+                parameters=[{
+                    'destination_frame': 'base_link',
+                    'scan_topics': ['/scan', '/camera_scan'],
+                    'output_topic': '/merged_scan',
+                    'angle_min': -3.14159,
+                    'angle_max':  3.14159,
+                    'angle_increment': 0.0058,
+                    'scan_time': 0.1,
+                    'range_min': 0.1,
+                    'range_max': 12.0,
                 }],
             ),
         ],
@@ -271,9 +321,13 @@ def generate_launch_description():
     ld.add_action(LogInfo(msg='[system] Step 4/5 — m-explore will start in 15 s (waits for Nav2)'))
     ld.add_action(explore_node)
 
-    ld.add_action(LogInfo(msg='[system] Step 5/5 — Spatial calc + mission nodes start at t=50 s (after OAK-D is live)'))
+    ld.add_action(LogInfo(msg='[system] Step 5/6 — OAK-D camera + camera scan + scan merger'))
     ld.add_action(oakd_yolo_launch)
-    ld.add_action(fake_scan_node)
+    ld.add_action(camera_tf_override)
+    ld.add_action(camera_scan_node)
+    ld.add_action(scan_merger_node)
+
+    ld.add_action(LogInfo(msg='[system] Step 6/6 — Spatial calc + mission nodes start at t=50 s (after OAK-D is live)'))
     ld.add_action(camera_dependent_nodes)
 
     return ld
