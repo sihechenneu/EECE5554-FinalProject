@@ -14,7 +14,7 @@ from launch.actions import (
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution
 
-from launch_ros.actions import Node, PushRosNamespace
+from launch_ros.actions import Node, PushRosNamespace, SetParameter
 
 from nav2_common.launch import RewrittenYaml
 
@@ -96,34 +96,46 @@ def generate_launch_description():
 
     # -------------------------------------------------------------------------
     # SLAM — builds the map the moment the LiDAR scan comes in
+    # Delayed 8.0s to let base + Lidar + create3_republisher settle
     # -------------------------------------------------------------------------
-    slam_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            PathJoinSubstitution([pkg_tb4_nav, 'launch', 'slam.launch.py'])
-        ),
-        launch_arguments=[
-            ('use_sim_time', 'false'),
-            ('sync', 'true'),
-            ('params', _custom_slam_yaml),   # coarser res + lower update rates
+    slam_launch = TimerAction(
+        period=8.0,
+        actions=[
+            LogInfo(msg='[system] Starting SLAM (slam_toolbox online sync)...'),
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(
+                    PathJoinSubstitution([pkg_tb4_nav, 'launch', 'slam.launch.py'])
+                ),
+                launch_arguments=[
+                    ('use_sim_time', 'false'),
+                    ('sync', 'true'),
+                    ('params', _custom_slam_yaml),   # coarser res + lower update rates
+                ],
+            ),
         ],
     )
 
     # -------------------------------------------------------------------------
-    # Nav2 — needs SLAM's /map, so give SLAM 5 s to publish the first map tile
+    # Nav2 — needs SLAM's /map, so give SLAM 2 s to publish the first map tile
     # -------------------------------------------------------------------------
     nav2_launch = TimerAction(
-        period=5.0,
+        period=10.0,
         actions=[
             LogInfo(msg='[system] Starting Nav2 navigation stack...'),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(
-                    PathJoinSubstitution([pkg_tb4_nav, 'launch', 'nav2.launch.py'])
-                ),
-                launch_arguments=[
-                    ('use_sim_time', 'false'),
-                    ('params_file', _custom_nav2_yaml),  # reduced frequencies + fake_depth_scan
-                ],
-            ),
+            GroupAction(
+                actions=[
+                    SetParameter(name='bond_timeout', value=60.0),
+                    IncludeLaunchDescription(
+                        PythonLaunchDescriptionSource(
+                            PathJoinSubstitution([pkg_tb4_nav, 'launch', 'nav2.launch.py'])
+                        ),
+                        launch_arguments=[
+                            ('use_sim_time', 'false'),
+                            ('params_file', _custom_nav2_yaml),  # reduced frequencies + fake_depth_scan
+                        ],
+                    ),
+                ]
+            )
         ],
     )
 
@@ -151,11 +163,11 @@ def generate_launch_description():
 
     # -------------------------------------------------------------------------
     # Custom OAK-D + on-device YOLO camera (replaces stock oakd.launch.py)
-    # Delayed 45 s: Nav2 + SLAM + explore all settle first, leaving maximum
+    # Delayed 25 s: Nav2 + SLAM all settle first, leaving maximum
     # USB bandwidth and CPU headroom for the DepthAI pipeline init.
     # -------------------------------------------------------------------------
     oakd_yolo_launch = TimerAction(
-        period=45.0,
+        period=25.0,
         actions=[
             LogInfo(msg='[system] Starting OAK-D with YOLO configuration...'),
             IncludeLaunchDescription(
@@ -171,10 +183,16 @@ def generate_launch_description():
     # Uses a static_transform_publisher to override shell_link → oakd_camera_bracket.
     # Edit default values in camera_tf_override.launch.py to match measurements.
     # -------------------------------------------------------------------------
-    camera_tf_override = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(_this_dir, 'camera_tf_override.launch.py')
-        ),
+    camera_tf_override = TimerAction(
+        period=25.0,
+        actions=[
+            LogInfo(msg='[system] Starting camera_tf_override...'),
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(
+                    os.path.join(_this_dir, 'camera_tf_override.launch.py')
+                ),
+            )
+        ]
     )
 
     # -------------------------------------------------------------------------
@@ -184,7 +202,7 @@ def generate_launch_description():
     # Published to /camera_scan.  Started 5 s after the camera.
     # -------------------------------------------------------------------------
     camera_scan_node = TimerAction(
-        period=50.0,
+        period=30.0,
         actions=[
             LogInfo(msg='[system] Starting pointcloud_to_laserscan (door threshold detector)...'),
             Node(
@@ -221,10 +239,10 @@ def generate_launch_description():
     # Scan merger — merges RPLidar /scan + camera /camera_scan into a single
     # /merged_scan topic for SLAM and Nav2.  Custom node in the core package
     # (replaces ira_laser_tools which is not available for Jazzy).
-    # Delayed 55 s so both scan sources are live.
+    # Delayed so both scan sources are live.
     # -------------------------------------------------------------------------
     scan_merger_node = TimerAction(
-        period=55.0,
+        period=32.0,
         actions=[
             LogInfo(msg='[system] Starting scan merger (LiDAR + camera → /merged_scan)...'),
             Node(
@@ -252,7 +270,7 @@ def generate_launch_description():
     # Mission nodes — started after camera is confirmed live
     # -------------------------------------------------------------------------
     camera_dependent_nodes = TimerAction(
-        period=50.0,
+        period=35.0,
         actions=[
             LogInfo(msg='[system] Starting spatial calculator and mission nodes...'),
             Node(
@@ -309,25 +327,21 @@ def generate_launch_description():
     ld.add_action(param_file_cmd)
 
     ld.add_action(LogInfo(msg='[system] ===== Autonomous Trash Collection System ====='))
-    ld.add_action(LogInfo(msg='[system] Step 1/5 — Starting TurtleBot4 base modules (robot, LiDAR, description, teleop)'))
+    ld.add_action(LogInfo(msg='[system] Step 1/4 — Starting TurtleBot4 base modules (robot, LiDAR, description, teleop)'))
     ld.add_action(GroupAction(tb4_actions))
 
-    ld.add_action(LogInfo(msg='[system] Step 2/5 — Starting SLAM (slam_toolbox online sync)'))
+    ld.add_action(LogInfo(msg='[system] Step 2/4 — SLAM + Nav2 will start in 8-10 s (SD Card read)'))
     ld.add_action(slam_launch)
-
-    ld.add_action(LogInfo(msg='[system] Step 3/5 — Nav2 will start in 5 s (waits for first SLAM map tile)'))
     ld.add_action(nav2_launch)
 
-    ld.add_action(LogInfo(msg='[system] Step 4/5 — m-explore will start in 15 s (waits for Nav2)'))
-    ld.add_action(explore_node)
-
-    ld.add_action(LogInfo(msg='[system] Step 5/6 — OAK-D camera + camera scan + scan merger'))
+    ld.add_action(LogInfo(msg='[system] Step 3/4 — OAK-D vision stack will start in 25 s'))
     ld.add_action(oakd_yolo_launch)
     ld.add_action(camera_tf_override)
     ld.add_action(camera_scan_node)
     ld.add_action(scan_merger_node)
 
-    ld.add_action(LogInfo(msg='[system] Step 6/6 — Spatial calc + mission nodes start at t=50 s (after OAK-D is live)'))
+    ld.add_action(LogInfo(msg='[system] Step 4/4 — Mission nodes & explorer start t=35-40 s'))
     ld.add_action(camera_dependent_nodes)
+    ld.add_action(explore_node)
 
     return ld

@@ -374,3 +374,10 @@ docking_server:
       k_delta: 2.0
       v_linear_min: 0.15
       v_linear_max: 0.15
+
+lifecycle_manager_navigation:
+  ros__parameters:
+    autostart: true
+    node_names: ['map_server', 'amcl', 'controller_server', 'planner_server', 'behavior_server', 'bt_navigator', 'waypoint_follower']
+    bond_timeout: 10.0
+
