@@ -26,6 +26,8 @@ find_package(std_srvs REQUIRED)
 list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 find_package(pcl_conversions REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io)
+find_package(Python3 REQUIRED COMPONENTS NumPy)
+include_directories(${Python3_NumPy_INCLUDE_DIRS})
 
 # Interfaces (msg/srv)
 rosidl_generate_interfaces(${PROJECT_NAME}
