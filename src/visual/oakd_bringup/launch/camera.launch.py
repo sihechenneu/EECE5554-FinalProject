@@ -5,6 +5,8 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch_ros.actions import LoadComposableNodes
+from launch_ros.descriptions import ComposableNode
 
 def generate_launch_description():
     # 1. Get the dynamic path to our custom package's share directory
@@ -61,10 +63,28 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(oakd_launch_path),
         launch_arguments={
             'params_file': tmp_yaml.name,
-            'camera': 'oakd_pro'
+            'camera': 'oakd_pro',
+            'pointcloud.enable': 'false'
         }.items()
     )
     
+    # pointcloud_node = LoadComposableNodes(
+    #     target_container='oakd_container',
+    #     composable_node_descriptions=[
+    #         ComposableNode(
+    #             package='depth_image_proc',
+    #             plugin='depth_image_proc::PointCloudXyzNode',
+    #             name='point_cloud_xyz',
+    #             remappings=[
+    #                 ('image_rect', '/oakd/stereo/image_raw'),
+    #                 ('camera_info', '/oakd/stereo/camera_info'),
+    #                 ('points', '/oakd/stereo/points'),
+    #             ],
+    #         ),
+    #     ],
+    # )
+    
     return LaunchDescription([
-        oakd_launch
+        oakd_launch,
+        # pointcloud_node
     ])
