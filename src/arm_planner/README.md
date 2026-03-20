@@ -136,19 +136,66 @@ GRIPPER_CLOSE_PWM = -350    # PWM effort to close
 
 ---
 
+### `moveit_pick_and_place`
+
+MoveIt-based pick-and-place that accepts a 3D Cartesian target instead of hardcoded joint waypoints. MoveIt solves IK and plans collision-free trajectories automatically.
+
+**Requires 3 terminals:**
+
+```bash
+# T1: xs_sdk (hardware driver)
+ros2 launch interbotix_xsarm_control xsarm_control.launch.py robot_model:=px100 use_rviz:=false
+
+# T2: MoveIt + trajectory bridge
+ros2 launch px100_planner px100_moveit.launch.py \
+    use_actual:=true use_fake:=false use_fake_controller:=false use_moveit_rviz:=false
+
+# T3: pick-and-place node
+ros2 run arm_planner moveit_pick_and_place --ros-args -r __ns:=/px100
+```
+
+**Parameters (override target coordinates):**
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `target_x/y/z` | `0.15 / 0.0 / 0.02` | Pick position in base_link frame (m) |
+| `place_x/y/z` | `-0.10 / 0.12 / 0.10` | Place position (m) |
+| `planning_time` | `5.0` | Max planning time per move (s) |
+
+```bash
+ros2 run arm_planner moveit_pick_and_place --ros-args -r __ns:=/px100 \
+    -p target_x:=0.12 -p target_y:=0.05 -p target_z:=0.03
+```
+
+**Sequence:** SDK Home (escape collision poses) → MoveIt Home → Open gripper → Pre-grasp → Grasp → Close → Lift → Place → Release → Home
+
+**Key design notes:**
+- Position-only IK (4-DOF arm cannot control full 6-DOF orientation)
+- Gripper controlled via SDK PWM commands (not MoveIt) since the gripper runs in PWM mode
+- `sdk_trajectory_controller` bridges MoveIt's `FollowJointTrajectory` actions to xs_sdk topics
+- Collision scene stubs are in place for future obstacle avoidance
+
+---
+
 ## Architecture
 
 ```
-arm_planner nodes
-    │
-    ├─ JointGroupCommand   ──►  /{ns}/commands/joint_group   (arm 4-DOF)
-    ├─ JointSingleCommand  ──►  /{ns}/commands/joint_single  (gripper PWM)
-    ├─ JointState           ◄──  /{ns}/joint_states           (position feedback)
-    │
-    └─ Services:
-         /{ns}/torque_enable          — enable motors on startup
-         /{ns}/set_motor_registers    — set Profile_Velocity / Profile_Acceleration
-         /{ns}/set_operating_modes    — switch gripper to PWM mode
+Direct SDK path (point_to_point, pick_and_place):
+
+    node ──► commands/joint_group   (arm)
+         ──► commands/joint_single  (gripper PWM)
+         ◄── joint_states           (feedback)
+
+MoveIt path (moveit_pick_and_place):
+
+              moveit_pick_and_place ──► MoveGroup action ──► move_group (planning)
+                                                                   │
+                              sdk_trajectory_controller ◄── FollowJointTrajectory
+                                  │
+                                  ├──► commands/joint_group   (arm)
+                                  └──► set_motor_registers    (profile tuning)
+
+    Gripper: moveit_pick_and_place ──► commands/joint_single  (PWM, bypasses MoveIt)
 ```
 
 ---
