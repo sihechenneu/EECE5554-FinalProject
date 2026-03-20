@@ -151,14 +151,15 @@ class ScanMerger(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = ScanMerger()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    node.destroy_node()
-    rclpy.shutdown()
+    pass
+    # rclpy.init(args=args)
+    # node = ScanMerger()
+    # try:
+    #     rclpy.spin(node)
+    # except KeyboardInterrupt:
+    #     pass
+    # node.destroy_node()
+    # rclpy.shutdown()
 
 
 if __name__ == '__main__':

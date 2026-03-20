@@ -10,7 +10,11 @@ from launch.actions import (
     IncludeLaunchDescription,
     LogInfo,
     TimerAction,
+    RegisterEventHandler,
+    EmitEvent,
 )
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution
 
@@ -32,6 +36,7 @@ def generate_launch_description():
     pkg_tb4_nav = get_package_share_directory('turtlebot4_navigation')
     pkg_oakd_bringup = get_package_share_directory('oakd_bringup')
     pkg_explore = get_package_share_directory('explore_lite')
+    pkg_ground_projection = get_package_share_directory('ground_projection')
 
     _this_dir = os.path.dirname(os.path.realpath(__file__))
     _cfg = os.path.join(_this_dir, '..', 'config')
@@ -62,6 +67,21 @@ def generate_launch_description():
         root_key=namespace,
         param_rewrites={},
         convert_types=True,
+    )
+
+    # -------------------------------------------------------------------------
+    # Global System Crash Monitor
+    # -------------------------------------------------------------------------
+    def shutdown_on_crash(event, context):
+        if event.returncode != 0 and event.returncode is not None:
+            return [
+                LogInfo(msg=f'[system] FATAL ERROR: Process (PID {event.pid}) died with exit code {event.returncode}. Shutting down entire system.'),
+                EmitEvent(event=Shutdown(reason=f'Process crashed with code {event.returncode}'))
+            ]
+        return []
+
+    crash_handler = RegisterEventHandler(
+        OnProcessExit(on_exit=shutdown_on_crash)
     )
 
     # -------------------------------------------------------------------------
@@ -96,19 +116,19 @@ def generate_launch_description():
 
     # -------------------------------------------------------------------------
     # SLAM — builds the map the moment the LiDAR scan comes in
-    # Delayed 8.0s to let base + Lidar + create3_republisher settle
+    # Delayed 18.0s to let base + Lidar + Create3 USB0 bridge discover DDS
     # -------------------------------------------------------------------------
     slam_launch = TimerAction(
-        period=8.0,
+        period=18.0,
         actions=[
-            LogInfo(msg='[system] Starting SLAM (slam_toolbox online sync)...'),
+            LogInfo(msg='[system] Starting SLAM (slam_toolbox async)...'),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(
                     PathJoinSubstitution([pkg_tb4_nav, 'launch', 'slam.launch.py'])
                 ),
                 launch_arguments=[
                     ('use_sim_time', 'false'),
-                    ('sync', 'true'),
+                    ('sync', 'false'),
                     ('params', _custom_slam_yaml),   # coarser res + lower update rates
                 ],
             ),
@@ -119,7 +139,7 @@ def generate_launch_description():
     # Nav2 — needs SLAM's /map, so give SLAM 2 s to publish the first map tile
     # -------------------------------------------------------------------------
     nav2_launch = TimerAction(
-        period=10.0,
+        period=20.0,
         actions=[
             LogInfo(msg='[system] Starting Nav2 navigation stack...'),
             GroupAction(
@@ -175,6 +195,12 @@ def generate_launch_description():
                     PathJoinSubstitution([pkg_oakd_bringup, 'launch', 'camera.launch.py'])
                 ),
             ),
+            LogInfo(msg='[system] Starting ground_projection (depth to LaserScan)...'),
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(
+                    PathJoinSubstitution([pkg_ground_projection, 'launch', 'ground_projection.launch.py'])
+                ),
+            ),
         ],
     )
 
@@ -201,39 +227,39 @@ def generate_launch_description():
     # min_height / max_height target the door-frame band relative to the camera.
     # Published to /camera_scan.  Started 5 s after the camera.
     # -------------------------------------------------------------------------
-    camera_scan_node = TimerAction(
-        period=30.0,
-        actions=[
-            LogInfo(msg='[system] Starting pointcloud_to_laserscan (door threshold detector)...'),
-            Node(
-                package='pointcloud_to_laserscan',
-                executable='pointcloud_to_laserscan_node',
-                name='pointcloud_to_laserscan',
-                output='screen',
-                remappings=[
-                    ('cloud_in', '/oakd/stereo/points'),
-                    ('scan', '/camera_scan'),
-                ],
-                parameters=[{
-                    # Height band (m) relative to the camera optical frame.
-                    # Adjust these to slice exactly through the door-frame band.
-                    # Example: camera at 0.25 m above floor → frame at floor
-                    #   min_height ≈ -0.27  (just below floor relative to cam)
-                    #   max_height ≈ -0.22  (2-3 cm above floor relative to cam)
-                    'min_height': -0.27,
-                    'max_height': -0.22,
-                    'angle_min': -1.0472,   # -60 deg — OAK-D H-FOV is ~73°
-                    'angle_max':  1.0472,   #  60 deg
-                    'angle_increment': 0.0087,  # ~0.5° resolution
-                    'scan_time': 0.1,
-                    'range_min': 0.3,
-                    'range_max': 3.0,
-                    'target_frame': 'base_link',
-                    'use_inf': True,
-                }],
-            ),
-        ],
-    )
+    # camera_scan_node = TimerAction(
+    #     period=30.0,
+    #     actions=[
+    #         LogInfo(msg='[system] Starting pointcloud_to_laserscan (door threshold detector)...'),
+    #         Node(
+    #             package='pointcloud_to_laserscan',
+    #             executable='pointcloud_to_laserscan_node',
+    #             name='pointcloud_to_laserscan',
+    #             output='screen',
+    #             remappings=[
+    #                 ('cloud_in', '/oakd/stereo/points'),
+    #                 ('scan', '/camera_scan'),
+    #             ],
+    #             parameters=[{
+    #                 # Height band (m) relative to the camera optical frame.
+    #                 # Adjust these to slice exactly through the door-frame band.
+    #                 # Example: camera at 0.25 m above floor → frame at floor
+    #                 #   min_height ≈ -0.27  (just below floor relative to cam)
+    #                 #   max_height ≈ -0.22  (2-3 cm above floor relative to cam)
+    #                 'min_height': -0.27,
+    #                 'max_height': -0.22,
+    #                 'angle_min': -1.0472,   # -60 deg — OAK-D H-FOV is ~73°
+    #                 'angle_max':  1.0472,   #  60 deg
+    #                 'angle_increment': 0.0087,  # ~0.5° resolution
+    #                 'scan_time': 0.1,
+    #                 'range_min': 0.3,
+    #                 'range_max': 3.0,
+    #                 'target_frame': 'base_link',
+    #                 'use_inf': True,
+    #             }],
+    #         ),
+    #     ],
+    # )
 
     # -------------------------------------------------------------------------
     # Scan merger — merges RPLidar /scan + camera /camera_scan into a single
@@ -241,29 +267,29 @@ def generate_launch_description():
     # (replaces ira_laser_tools which is not available for Jazzy).
     # Delayed so both scan sources are live.
     # -------------------------------------------------------------------------
-    scan_merger_node = TimerAction(
-        period=32.0,
-        actions=[
-            LogInfo(msg='[system] Starting scan merger (LiDAR + camera → /merged_scan)...'),
-            Node(
-                package='core',
-                executable='scan_merger',
-                name='scan_merger',
-                output='screen',
-                parameters=[{
-                    'destination_frame': 'base_link',
-                    'scan_topics': ['/scan', '/camera_scan'],
-                    'output_topic': '/merged_scan',
-                    'angle_min': -3.14159,
-                    'angle_max':  3.14159,
-                    'angle_increment': 0.0058,
-                    'scan_time': 0.1,
-                    'range_min': 0.1,
-                    'range_max': 12.0,
-                }],
-            ),
-        ],
-    )
+    # scan_merger_node = TimerAction(
+    #     period=32.0,
+    #     actions=[
+    #         LogInfo(msg='[system] Starting scan merger (LiDAR + camera → /merged_scan)...'),
+    #         Node(
+    #             package='core',
+    #             executable='scan_merger',
+    #             name='scan_merger',
+    #             output='screen',
+    #             parameters=[{
+    #                 'destination_frame': 'base_link',
+    #                 'scan_topics': ['/scan', '/camera_scan'],
+    #                 'output_topic': '/merged_scan',
+    #                 'angle_min': -3.14159,
+    #                 'angle_max':  3.14159,
+    #                 'angle_increment': 0.0058,
+    #                 'scan_time': 0.1,
+    #                 'range_min': 0.1,
+    #                 'range_max': 12.0,
+    #             }],
+    #         ),
+    #     ],
+    # )
 
     # -------------------------------------------------------------------------
     # Spatial calculator — lifts OAK-D 3D detections to /yolo/spatial_detections
@@ -272,20 +298,7 @@ def generate_launch_description():
     camera_dependent_nodes = TimerAction(
         period=35.0,
         actions=[
-            LogInfo(msg='[system] Starting spatial calculator and mission nodes...'),
-            Node(
-                package='spatial_calculator',
-                executable='spatial_calculator',
-                name='spatial_calculator',
-                output='screen',
-                parameters=[{
-                    'depth_topic': '/oakd/stereo/image_raw',
-                    'info_topic': '/oakd/stereo/camera_info',
-                    'yolo_topic': '/oakd/nn/spatial_detections',
-                    'yolo_type': 'Detection3DArray',
-                    'output_topic': '/yolo/spatial_detections',
-                }],
-            ),
+            LogInfo(msg='[system] Starting mission nodes...'),
             Node(
                 package='core',
                 executable='mission_state_machine',
@@ -324,6 +337,7 @@ def generate_launch_description():
         )
 
     ld = LaunchDescription()
+    ld.add_action(crash_handler)
     ld.add_action(param_file_cmd)
 
     ld.add_action(LogInfo(msg='[system] ===== Autonomous Trash Collection System ====='))
@@ -337,8 +351,8 @@ def generate_launch_description():
     ld.add_action(LogInfo(msg='[system] Step 3/4 — OAK-D vision stack will start in 25 s'))
     ld.add_action(oakd_yolo_launch)
     ld.add_action(camera_tf_override)
-    ld.add_action(camera_scan_node)
-    ld.add_action(scan_merger_node)
+    # ld.add_action(camera_scan_node)
+    # ld.add_action(scan_merger_node)
 
     ld.add_action(LogInfo(msg='[system] Step 4/4 — Mission nodes & explorer start t=35-40 s'))
     ld.add_action(camera_dependent_nodes)

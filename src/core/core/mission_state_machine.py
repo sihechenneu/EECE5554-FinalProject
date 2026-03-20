@@ -2,16 +2,17 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
-from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
 from std_msgs.msg import Bool
 from sensor_msgs.msg import BatteryState
 from vision_msgs.msg import Detection3DArray
 from geometry_msgs.msg import PoseStamped, Point
+from nav_msgs.msg import OccupancyGrid, Odometry
 from nav2_msgs.action import NavigateToPose
 from irobot_create_msgs.action import Dock, Undock
 from core_interfaces.action import PickUp
+import random
 
 from enum import Enum
 import math
@@ -26,6 +27,7 @@ class MainState(Enum):
     DEPOSIT = 4
     DOCK = 5
     CHARGING = 6
+    PATROL = 7
 
 class DetectionFilter:
     def __init__(self, time_window=1.0, required_hits=5, max_variance=0.05):
@@ -66,14 +68,16 @@ class MissionStateMachine(Node):
         self.declare_parameter('approach_distance', 0.3) # 30cm away from target
         
         # Filter
-        self.filter = DetectionFilter(time_window=2.0, required_hits=3, max_variance=0.1)
+        self.filter = DetectionFilter(time_window=5.0, required_hits=2, max_variance=0.2)
         
         # Callbacks
-        self.cb_group = ReentrantCallbackGroup()
+        self.cb_group = MutuallyExclusiveCallbackGroup()
         
         # Subscriptions
-        self.create_subscription(Detection3DArray, '/yolo/spatial_detections', self.yolo_cb, 10, callback_group=self.cb_group)
+        self.create_subscription(Detection3DArray, '/oakd/nn/spatial_detections', self.yolo_cb, 10, callback_group=self.cb_group)
         self.create_subscription(BatteryState, '/battery_state', self.battery_cb, 10, callback_group=self.cb_group)
+        self.create_subscription(OccupancyGrid, '/map', self.map_cb, 10, callback_group=self.cb_group)
+        self.create_subscription(Odometry, '/odom', self.odom_cb, 10, callback_group=self.cb_group)
         
         # Publishers
         self.explore_pub = self.create_publisher(Bool, '/explore/resume', 1)
@@ -90,11 +94,15 @@ class MissionStateMachine(Node):
         self.low_battery_triggered = False
         self._detection_count = 0    # total detections received (any state)
         self._explore_tick = 0       # ticks in EXPLORE state for heartbeat
+        
+        self.map_data = None
+        self.last_pose = None
+        self.last_move_time = time.time()
 
         # Timer loop for state machine management
         self.timer = self.create_timer(1.0, self.state_machine_loop)
         self.get_logger().info('Mission State Machine initialized. State: UNDOCK')
-        self.get_logger().info('  Subscribed to /yolo/spatial_detections for trash detection')
+        self.get_logger().info('  Subscribed to /oakd/nn/spatial_detections for trash detection')
         self.get_logger().info('  Publishing /explore/resume to control frontier explorer')
         self.get_logger().info('  Using navigate_to_pose action for movement')
         
@@ -106,7 +114,7 @@ class MissionStateMachine(Node):
                 f'Received {n} detection(s) (total: {self._detection_count})'
             )
 
-        if self.state != MainState.EXPLORE:
+        if self.state not in (MainState.EXPLORE, MainState.PATROL):
             return
 
         for det in msg.detections:
@@ -155,13 +163,28 @@ class MissionStateMachine(Node):
             self.low_battery_triggered = False
             self.transition_to(MainState.UNDOCK)
             
+    def map_cb(self, msg):
+        self.map_data = msg
+        
+    def odom_cb(self, msg):
+        current_pose = (msg.pose.pose.position.x, msg.pose.pose.position.y)
+        if self.last_pose is None:
+            self.last_pose = current_pose
+            self.last_move_time = time.time()
+            return
+            
+        dist = math.hypot(current_pose[0] - self.last_pose[0], current_pose[1] - self.last_pose[1])
+        if dist > 0.2:
+            self.last_pose = current_pose
+            self.last_move_time = time.time()
+            
     def transition_to(self, new_state):
         self.get_logger().info(f"Transitioning: {self.state.name} -> {new_state.name}")
         self.state = new_state
         self.action_in_progress = False
         
         if new_state not in (MainState.EXPLORE, MainState.UNDOCK, MainState.CHARGING):
-            # Tell m-explore to pause
+            # Tell m-explore to pause permanently
             msg = Bool()
             msg.data = False
             self.explore_pub.publish(msg)
@@ -193,6 +216,43 @@ class MissionStateMachine(Node):
                     f'[EXPLORE] Running — {self._explore_tick} s elapsed, '
                     f'{self._detection_count} detections so far'
                 )
+            
+            # If frontier exploration is physically stuck or finished for 20 seconds, fallback to infinite random PATROL    
+            if time.time() - self.last_move_time > 20.0 and self.map_data is not None:
+                self.get_logger().warn("Frontier exploration seems exhausted. Taking over with random PATROL fallback!")
+                self.transition_to(MainState.PATROL)
+                
+        elif self.state == MainState.PATROL:
+            if not self.action_in_progress and self.map_data is not None:
+                # Find all known completely free obstacle grid cells (value == 0)
+                width = self.map_data.info.width
+                origin_x = self.map_data.info.origin.position.x
+                origin_y = self.map_data.info.origin.position.y
+                res = self.map_data.info.resolution
+                
+                free_indices = [i for i, val in enumerate(self.map_data.data) if val == 0]
+                if not free_indices:
+                    self.get_logger().warn("Map has zero free cells! Cannot patrol.")
+                    return
+                    
+                target_idx = random.choice(free_indices)
+                gx = (target_idx % width) * res + origin_x
+                gy = (target_idx // width) * res + origin_y
+                
+                self.action_in_progress = True
+                goal_msg = NavigateToPose.Goal()
+                goal_msg.pose.header.frame_id = 'map'
+                goal_msg.pose.pose.position.x = float(gx)
+                goal_msg.pose.pose.position.y = float(gy)
+                goal_msg.pose.pose.orientation.w = 1.0
+                
+                self.get_logger().info(f"[PATROL] Sending random navigation goal to ({gx:.2f}, {gy:.2f})...")
+                if not self.nav_client.server_is_ready():
+                    self.get_logger().warn("Nav2 server not ready — retrying next tick.")
+                    self.action_in_progress = False
+                    return
+                # If patrol goal succeeds or fails, instantly pick another random PATROL node
+                self._send_nav_goal(goal_msg, MainState.PATROL, MainState.PATROL)
                 
         elif self.state == MainState.APPROACH:
             if not self.action_in_progress and self.target_position is not None:
@@ -328,9 +388,8 @@ class MissionStateMachine(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = MissionStateMachine()
-    executor = MultiThreadedExecutor()
     try:
-        rclpy.spin(node, executor=executor)
+        rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     node.destroy_node()
