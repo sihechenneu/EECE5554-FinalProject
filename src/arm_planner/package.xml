@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>arm_planner</name>
+  <version>0.2.0</version>
+  <description>Direct joint control for PincherX-100 arm via Interbotix XS SDK</description>
+  <maintainer email="sheng.wen@northeastern.edu">Sheng Wen</maintainer>
+  <license>BSD</license>
+
+  <depend>rclpy</depend>
+  <depend>sensor_msgs</depend>
+  <depend>interbotix_xs_msgs</depend>
+
+  <exec_depend>interbotix_xsarm_control</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
