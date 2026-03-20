@@ -1,21 +1,21 @@
 # arm_planner
 
-ROS 2 Python package for motion planning scripts targeting the PincherX-100 (px100) arm via MoveIt 2.
+ROS 2 Python package for direct joint control of the PincherX-100 (px100) arm via the Interbotix XS SDK.
 
 ## Prerequisites
 
-MoveIt 2 must be running before any node in this package is launched:
+The Interbotix XS SDK driver must be running before any node in this package is launched:
 
 ```bash
 source install/setup.bash
-ros2 launch px100_planner px100_moveit.launch.py
+ros2 launch interbotix_xsarm_control xsarm_control.launch.py robot_model:=px100
 ```
 
-This starts:
-- `move_group` (motion planner + trajectory executor)
-- `robot_state_publisher` (URDF → TF)
-- `fake_trajectory_controller` (FollowJointTrajectory action servers + 50 Hz joint_states publisher for RViz animation)
-- RViz2 with the MoveIt plugin
+This starts the `xs_sdk` node which connects to the physical arm over USB and exposes:
+- `commands/joint_group` — publish joint positions for a group of motors
+- `commands/joint_single` — publish a single joint command (e.g. gripper)
+- `joint_states` — current motor positions, velocities, and efforts
+- `torque_enable`, `set_operating_modes`, `set_motor_registers` — configuration services
 
 ## Build
 
@@ -29,7 +29,7 @@ source install/setup.bash
 
 ### `point_to_point`
 
-Plans and executes a joint-space A → B sequence using MoveIt's `move_group` action server.
+Moves the arm through a joint-space A → B sequence by publishing directly to the XS SDK.
 
 **Joint order:** `[waist, shoulder, elbow, wrist_angle]` (radians)
 
@@ -43,20 +43,18 @@ Plans and executes a joint-space A → B sequence using MoveIt's `move_group` ac
 
 **Parameters:**
 
-| Parameter        | Type         | Default                    | Description                        |
-|------------------|--------------|----------------------------|------------------------------------|
-| `group_name`     | string       | `interbotix_arm`           | MoveIt planning group              |
-| `velocity_scale` | double       | `0.3`                      | Max velocity scaling factor (0–1)  |
-| `accel_scale`    | double       | `0.3`                      | Max acceleration scaling factor    |
-| `joint_target_a` | double array | `[0.0, 0.0, 0.0, 0.0]`    | Target A joint positions (rad)     |
-| `joint_target_b` | double array | `[0.5, -0.3, 0.4, -0.2]`  | Target B joint positions (rad)     |
+| Parameter        | Type         | Default                    | Description                          |
+|------------------|--------------|----------------------------|--------------------------------------|
+| `joint_target_a` | double array | `[0.0, 0.0, 0.0, 0.0]`    | Target A joint positions (rad)       |
+| `joint_target_b` | double array | `[0.5, -0.3, 0.4, -0.2]`  | Target B joint positions (rad)       |
+| `moving_time`    | double       | `2.0`                      | Movement duration per step (seconds) |
+| `accel_time`     | double       | `0.3`                      | Acceleration ramp time (seconds)     |
 
 **Run:**
 
 ```bash
 source install/setup.bash
-ros2 run arm_planner point_to_point \
-    --ros-args -r __ns:=/px100 \
+ros2 run arm_planner point_to_point --ros-args -r __ns:=/px100 \
     -p joint_target_a:="[0.0, 0.0, 0.0, 0.0]" \
     -p joint_target_b:="[0.5, -0.3, 0.4, -0.2]"
 ```
@@ -64,23 +62,22 @@ ros2 run arm_planner point_to_point \
 **Expected output:**
 
 ```
-[INFO] Waiting for move_group action server …
-[INFO] Connected to move_group.
+[INFO] Waiting for xs_sdk services …
+[INFO] Connected to xs_sdk.
+[INFO] Joint states received.
 [INFO] --- Starting point-to-point sequence ---
-[INFO] Planning to A: [0.0, 0.0, 0.0, 0.0]
-[INFO] A: SUCCESS  (plan time 0.000s)
-[INFO] Planning to B: [0.5, -0.3, 0.4, -0.2]
-[INFO] B: SUCCESS  (plan time 0.271s)
+[INFO] Moving to A: [0.0, 0.0, 0.0, 0.0]
+[INFO] A: OK
+[INFO] Moving to B: [0.5, -0.3, 0.4, -0.2]
+[INFO] B: OK
 [INFO] --- Sequence complete: A → B done ---
 ```
-
-RViz shows the arm animating through both moves. If A is the same as the arm's current pose, no visible motion occurs for that leg (expected).
 
 ---
 
 ### `pick_and_place`
 
-Autonomous pick-and-place sequence simulating garbage retrieval and bin deposit.
+Autonomous pick-and-place sequence for garbage retrieval and bin deposit.
 The arm starts from Home, reaches down to grasp an object near the ground, lifts it,
 rotates ≈150° to face a trash bag, deposits at bag-opening height, then returns Home.
 
@@ -92,20 +89,20 @@ ros2 run arm_planner pick_and_place --ros-args -r __ns:=/px100
 
 **Sequence:**
 
-| Step      | Action                              | vel / acc |
-|-----------|-------------------------------------|-----------|
-| Home      | Move to resting pose `[0,0,0,0]`    | 0.3       |
-| Open      | Open gripper                        | —         |
-| Reach     | Extend arm toward object            | 0.4       |
-| Lower     | Descend to near-ground grasp height | 0.2 / 0.2 |
-| Close     | Close gripper (grasp)               | —         |
-| Lift      | Rise with object                    | 0.4       |
-| Rotate    | Waist ≈ 150° toward trash bag       | 0.3       |
-| PlaceHigh | Align over bag opening              | 0.2 / 0.2 |
-| Release   | Open gripper (drop)                 | —         |
-| Home      | Return to resting pose              | 0.3       |
+| Step      | Action                              | moving_time | accel_time |
+|-----------|-------------------------------------|-------------|------------|
+| Home      | Move to resting pose `[0,0,0,0]`   | 2000 ms     | 300 ms     |
+| Open      | Open gripper (PWM 350)              | —           | —          |
+| Reach     | Extend arm toward object            | 1500 ms     | 300 ms     |
+| Lower     | Descend to near-ground grasp height | 2500 ms     | 500 ms     |
+| Close     | Close gripper (PWM −350)            | —           | —          |
+| Lift      | Rise with object                    | 1500 ms     | 300 ms     |
+| Rotate    | Waist ≈ 150° toward trash bag       | 2000 ms     | 300 ms     |
+| PlaceHigh | Align over bag opening              | 2500 ms     | 500 ms     |
+| Release   | Open gripper (drop)                 | —           | —          |
+| Home      | Return to resting pose              | 2000 ms     | 300 ms     |
 
-The sequence aborts at the first failure; each step logs `OK` or `FAILED`.
+The sequence aborts at the first failure; each step logs `OK` or `FAILED`/`timed out`.
 
 **Tuning waypoints** — edit the constants at the top of `pick_and_place.py`:
 
@@ -114,8 +111,9 @@ REACH      = [ 0.00, -0.50,  0.50,  0.50]   # arm extended toward object
 LOWER      = [ 0.00, -1.00,  1.20,  0.80]   # gripper near ground
 ROTATE     = [ 2.62, -0.50,  0.50,  0.50]   # ≈150° waist rotation
 PLACE_HIGH = [ 2.62, -0.30,  0.30,  0.30]   # over bag opening
-OPEN  = 0.035   # left_finger open  (rad)
-CLOSE = 0.000   # left_finger closed (rad)
+
+GRIPPER_OPEN_PWM  =  350    # PWM effort to open
+GRIPPER_CLOSE_PWM = -350    # PWM effort to close
 ```
 
 ---
@@ -125,26 +123,29 @@ CLOSE = 0.000   # left_finger closed (rad)
 ```
 arm_planner nodes
     │
-    ├─ MoveGroup action        ──►  /px100/move_action
-    │    (arm motion, OMPL/RRTConnect, collision-aware)
+    ├─ JointGroupCommand   ──►  /{ns}/commands/joint_group   (arm 4-DOF)
+    ├─ JointSingleCommand  ──►  /{ns}/commands/joint_single  (gripper PWM)
+    ├─ JointState           ◄──  /{ns}/joint_states           (position feedback)
     │
-    └─ FollowJointTrajectory   ──►  /px100/fake_gripper_controller/follow_joint_trajectory
-         (gripper open/close, direct — no planning needed for 1-DOF)
+    └─ Services:
+         /{ns}/torque_enable          — enable motors on startup
+         /{ns}/set_motor_registers    — set Profile_Velocity / Profile_Acceleration
+         /{ns}/set_operating_modes    — switch gripper to PWM mode
 ```
 
 ---
 
 ## Troubleshooting
 
-**No animation in RViz:**
-- Verify `fake_trajectory_controller` is running: `ros2 node list | grep fake`
-- Check joint states are updating: `ros2 topic echo /px100/joint_states`
-- In RViz Displays, add a **RobotModel** display: Description Source = Topic,
-  Description Topic = `/px100/robot_description`, Durability = Transient Local
+**xs_sdk not found / services not available:**
+- Ensure the arm is plugged in via USB and the port is correct:
+  `ros2 launch interbotix_xsarm_control xsarm_control.launch.py robot_model:=px100 robot_port:=/dev/ttyUSB0`
+- Check `ls /dev/ttyUSB*` or `ls /dev/ttyDXL` to find the right port
 
-**Goal rejected / CONTROL_FAILED:**
-- Ensure MoveIt was launched with `px100_moveit.launch.py` (not the raw `xsarm_moveit.launch.py`)
-- Check the `move_group` terminal for error details
+**Arm not moving / timed out:**
+- Verify joint states are publishing: `ros2 topic echo /px100/joint_states`
+- Check that torque is enabled: motors should hold position when powered
+- Increase `SETTLE_TIMEOUT` in source if the arm is moving slowly
 
 **`install` directory layout error during build:**
 - Add `--merge-install` flag: `colcon build --packages-select arm_planner --symlink-install --merge-install`

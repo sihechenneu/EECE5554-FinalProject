@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Pick-and-place sequence for PincherX-100.
 
+Drives the arm directly via the Interbotix XS SDK (no MoveIt required).
+
 Steps: Home → Open → Reach → Lower → Grasp → Lift → Rotate → PlaceHigh → Release → Home
 
-Prerequisite — MoveIt must already be running:
-    ros2 launch px100_planner px100_moveit.launch.py
+Prerequisite — xs_sdk must already be running:
+    ros2 launch interbotix_xsarm_control xsarm_control.launch.py robot_model:=px100
 
 Run:
     ros2 run arm_planner pick_and_place --ros-args -r __ns:=/px100
@@ -12,121 +14,222 @@ Run:
 Joint order: [waist, shoulder, elbow, wrist_angle]  (radians)
 """
 
+import time
+
 import rclpy
-from rclpy.action import ActionClient
 from rclpy.node import Node
+from sensor_msgs.msg import JointState
+from interbotix_xs_msgs.msg import JointGroupCommand, JointSingleCommand
+from interbotix_xs_msgs.srv import OperatingModes, TorqueEnable, RegisterValues
 
-from moveit_msgs.action import MoveGroup
-from moveit_msgs.msg import Constraints, JointConstraint, MotionPlanRequest, PlanningOptions
-from control_msgs.action import FollowJointTrajectory
-from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
-from builtin_interfaces.msg import Duration
-
-
+ARM_GROUP = 'arm'
 ARM_JOINTS = ['waist', 'shoulder', 'elbow', 'wrist_angle']
 
 # Arm waypoints  [waist, shoulder, elbow, wrist_angle]  rad
-HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
-REACH      = [ 0.00, -0.50,  0.50,  0.50]   # arm extended toward object
-LOWER      = [ 0.00, -1.00,  1.20,  0.80]   # gripper near ground
-LIFT       = [ 0.00, -0.50,  0.50,  0.50]   # clear of ground with object
-ROTATE     = [ 2.62, -0.50,  0.50,  0.50]   # ≈150° toward trash bag
-PLACE_HIGH = [ 2.62, -0.30,  0.30,  0.30]   # over bag opening
+# ── Conservative test values (small angles, slow moves) ──
+# HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
+# REACH      = [ 0.00, -0.50,  0.50,  0.50]   # arm extended toward object
+# LOWER      = [ 0.00, -1.00,  1.20,  0.80]   # gripper near ground
+# LIFT       = [ 0.00, -0.50,  0.50,  0.50]   # clear of ground with object
+# ROTATE     = [ 2.62, -0.50,  0.50,  0.50]   # ≈150° toward trash bag
+# PLACE_HIGH = [ 2.62, -0.30,  0.30,  0.30]   # over bag opening
 
-OPEN  = 0.035   # left_finger open  (rad) — tune if needed
-CLOSE = 0.000   # left_finger closed (rad)
+HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
+REACH      = [ 0.00, -0.35,  0.30,  0.30]   # arm extended toward object
+LOWER      = [ 0.00, -1.00,  1.20,  0.80]   # gripper near ground
+LIFT       = [ 0.00, -0.30,  0.30,  0.30]   # clear of ground with object
+ROTATE     = [ 2.22, -0.30,  0.30,  0.30]   # ≈150° toward trash bag
+PLACE_HIGH = [ 2.22, -0.20,  0.20,  0.20]   # over bag opening
+
+# HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
+# REACH      = [ 0.00, -0.20,  0.20,  0.20]   # slight forward extend
+# LOWER      = [ 0.00, -0.35,  0.40,  0.30]   # modest lower
+# LIFT       = [ 0.00, -0.20,  0.20,  0.20]   # back to reach height
+# ROTATE     = [ 0.50, -0.20,  0.20,  0.20]   # ~29° waist turn
+# PLACE_HIGH = [ 0.50, -0.15,  0.15,  0.15]   # slight extend at rotated pos
+
+# Gripper commands (PWM effort)
+GRIPPER_OPEN_PWM  =  350
+GRIPPER_CLOSE_PWM = -350
+
+POSITION_TOLERANCE = 0.10   # rad
+SETTLE_TIMEOUT     = 8.0    # seconds
+GRIPPER_DELAY      = 3.0    # seconds to let gripper finish
 
 
 class PickAndPlace(Node):
 
     def __init__(self):
         super().__init__('pick_and_place')
-        self._arm     = ActionClient(self, MoveGroup, 'move_action')
-        self._gripper = ActionClient(self, FollowJointTrajectory,
-                                     'fake_gripper_controller/follow_joint_trajectory')
-        self._arm.wait_for_server()
-        self._gripper.wait_for_server()
+
+        # Arm joint-group publisher
+        self._arm_pub = self.create_publisher(
+            JointGroupCommand, 'commands/joint_group', 10)
+        # Gripper single-joint publisher
+        self._grip_pub = self.create_publisher(
+            JointSingleCommand, 'commands/joint_single', 10)
+
+        # Joint-state subscriber
+        self._joint_positions: dict[str, float] = {}
+        self._js_sub = self.create_subscription(
+            JointState, 'joint_states', self._js_cb, 10)
+
+        # Service clients
+        self._torque_cli = self.create_client(TorqueEnable, 'torque_enable')
+        self._reg_cli    = self.create_client(RegisterValues, 'set_motor_registers')
+
+        self.get_logger().info('Waiting for xs_sdk services …')
+        self._torque_cli.wait_for_service()
+        self._reg_cli.wait_for_service()
+        self.get_logger().info('Connected to xs_sdk.')
+
+        self._wait_for_joint_states()
         self.get_logger().info('Ready.')
 
-    # ── goal builders ──────────────────────────────────────────────────
+    # ── callbacks ────────────────────────────────────────────────────────
 
-    def _arm_goal(self, positions, vel=0.4, acc=0.4):
-        req = MotionPlanRequest()
-        req.group_name                      = 'interbotix_arm'
-        req.num_planning_attempts           = 10
-        req.allowed_planning_time           = 5.0
-        req.max_velocity_scaling_factor     = vel
-        req.max_acceleration_scaling_factor = acc
+    def _js_cb(self, msg: JointState):
+        for name, pos in zip(msg.name, msg.position):
+            self._joint_positions[name] = pos
 
-        c = Constraints()
-        for jname, pos in zip(ARM_JOINTS, positions):
-            jc = JointConstraint()
-            jc.joint_name = jname; jc.position = float(pos)
-            jc.tolerance_above = jc.tolerance_below = 0.01
-            jc.weight = 1.0
-            c.joint_constraints.append(jc)
-        req.goal_constraints.append(c)
+    def _wait_for_joint_states(self):
+        self.get_logger().info('Waiting for joint_states …')
+        while not all(j in self._joint_positions for j in ARM_JOINTS):
+            rclpy.spin_once(self, timeout_sec=0.1)
+        self.get_logger().info('Joint states received.')
 
-        g = MoveGroup.Goal()
-        g.request = req
-        g.planning_options = PlanningOptions()
-        g.planning_options.plan_only       = False
-        g.planning_options.replan          = True
-        g.planning_options.replan_attempts = 3
-        return g
+    # ── service helpers ──────────────────────────────────────────────────
 
-    def _gripper_goal(self, position):
-        traj = JointTrajectory()
-        traj.joint_names = ['left_finger']
-        pt = JointTrajectoryPoint()
-        pt.positions       = [float(position)]
-        pt.time_from_start = Duration(sec=1)
-        traj.points.append(pt)
-        return FollowJointTrajectory.Goal(trajectory=traj)
+    def _call_sync(self, client, request):
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(self, future)
+        return future.result()
 
-    # ── shared executor ───────────────────────────────────────────────
+    def _set_profile(self, moving_time_ms: int, accel_time_ms: int):
+        for reg, val in [('Profile_Velocity', moving_time_ms),
+                         ('Profile_Acceleration', accel_time_ms)]:
+            req = RegisterValues.Request()
+            req.cmd_type = 'group'
+            req.name = ARM_GROUP
+            req.reg = reg
+            req.value = val
+            self._call_sync(self._reg_cli, req)
 
-    def _exec(self, client, label, goal, ok_fn):
-        fut = client.send_goal_async(goal)
-        rclpy.spin_until_future_complete(self, fut)
-        h = fut.result()
-        if not h.accepted:
-            self.get_logger().error(f'{label}: rejected'); return False
-        rclpy.spin_until_future_complete(self, (rf := h.get_result_async()))
-        ok = ok_fn(rf.result().result)
-        (self.get_logger().info if ok else self.get_logger().error)(
-            f'{label}: {"OK" if ok else "FAILED"}')
-        return ok
+    def _torque_on(self):
+        req = TorqueEnable.Request()
+        req.cmd_type = 'group'
+        req.name = ARM_GROUP
+        req.enable = True
+        self._call_sync(self._torque_cli, req)
 
-    def _arm_exec(self, label, positions, vel=0.4, acc=0.4):
-        return self._exec(self._arm, label, self._arm_goal(positions, vel, acc),
-                          lambda r: r.error_code.val == 1)
+        req2 = TorqueEnable.Request()
+        req2.cmd_type = 'single'
+        req2.name = 'gripper'
+        req2.enable = True
+        self._call_sync(self._torque_cli, req2)
 
-    def _grip_exec(self, label, position):
-        return self._exec(self._gripper, label, self._gripper_goal(position),
-                          lambda r: r.error_code == 0)
+    # ── motion ───────────────────────────────────────────────────────────
 
-    # ── sequence ──────────────────────────────────────────────────────
+    def _at_target(self, target: list[float]) -> bool:
+        return all(
+            abs(self._joint_positions.get(j, float('inf')) - t) < POSITION_TOLERANCE
+            for j, t in zip(ARM_JOINTS, target))
+
+    def _arm_move(self, label: str, positions: list[float],
+                  moving_ms: int = 2000, accel_ms: int = 300) -> bool:
+        self._set_profile(moving_ms, accel_ms)
+
+        self.get_logger().info(
+            f'{label}: {[round(v, 4) for v in positions]}')
+
+        msg = JointGroupCommand()
+        msg.name = ARM_GROUP
+        msg.cmd = [float(p) for p in positions]
+        self._arm_pub.publish(msg)
+
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < SETTLE_TIMEOUT:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            if self._at_target(positions):
+                self.get_logger().info(f'{label}: OK')
+                return True
+
+        self.get_logger().error(f'{label}: timed out')
+        return False
+
+    def _grip(self, label: str, pwm: int) -> bool:
+        self.get_logger().info(f'{label}: PWM={pwm}')
+        msg = JointSingleCommand()
+        msg.name = 'gripper'
+        msg.cmd = float(pwm)
+        self._grip_pub.publish(msg)
+        # Give the gripper time to actuate (no position feedback for PWM mode)
+        time.sleep(GRIPPER_DELAY)
+        self.get_logger().info(f'{label}: OK')
+        return True
+
+    def _abort(self):
+        self.get_logger().error('!!! Sequence ABORTED !!!')
+
+    # ── sequence ─────────────────────────────────────────────────────────
 
     def run(self):
-        self.get_logger().info('=== Pick-and-place START ===')
+        self._torque_on()
 
+        # Set gripper to PWM mode for effort-based grasping
+        mode_cli = self.create_client(OperatingModes, 'set_operating_modes')
+        if mode_cli.wait_for_service(timeout_sec=5.0):
+            req = OperatingModes.Request()
+            req.cmd_type = 'single'
+            req.name = 'gripper'
+            req.mode = 'pwm'
+            req.profile_type = 'velocity'
+            req.profile_velocity = 0
+            req.profile_acceleration = 0
+            self._call_sync(mode_cli, req)
+
+        log = self.get_logger().info
+        log('=== Pick-and-place START ===')
+
+        # Phase 1: Initialize
+        log('>>> PHASE 1: Go Home & prepare gripper')
         ok = (
-            self._arm_exec ('Home',      HOME,       vel=0.3)          and
-            self._grip_exec('Open',      OPEN)                         and
-            self._arm_exec ('Reach',     REACH)                        and
-            self._arm_exec ('Lower',     LOWER,      vel=0.2, acc=0.2) and
-            self._grip_exec('Close',     CLOSE)                        and
-            self._arm_exec ('Lift',      LIFT)                         and
-            self._arm_exec ('Rotate',    ROTATE,     vel=0.3)          and
-            self._arm_exec ('PlaceHigh', PLACE_HIGH, vel=0.2, acc=0.2) and
-            self._grip_exec('Release',   OPEN)                         and
-            self._arm_exec ('Home',      HOME,       vel=0.3)
+            self._arm_move('Home',      HOME,       moving_ms=2000, accel_ms=300)  and
+            self._grip    ('Open',      GRIPPER_OPEN_PWM)
         )
+        if not ok: return self._abort()
+
+        # Phase 2: Pick
+        log('>>> PHASE 2: Reach, lower, and grasp object')
+        ok = (
+            self._arm_move('Reach',     REACH,      moving_ms=1500, accel_ms=300)  and
+            self._arm_move('Lower',     LOWER,      moving_ms=2500, accel_ms=500)  and
+            self._grip    ('Close',     GRIPPER_CLOSE_PWM)
+        )
+        if not ok: return self._abort()
+
+        # Phase 3: Transport
+        log('>>> PHASE 3: Lift and rotate to bin')
+        ok = (
+            self._arm_move('Lift',      LIFT,       moving_ms=1500, accel_ms=300)  and
+            self._arm_move('Rotate',    ROTATE,     moving_ms=2000, accel_ms=300)
+        )
+        if not ok: return self._abort()
+
+        # Phase 4: Place
+        log('>>> PHASE 4: Place and release')
+        ok = (
+            self._arm_move('PlaceHigh', PLACE_HIGH, moving_ms=2500, accel_ms=500)  and
+            self._grip    ('Release',   GRIPPER_OPEN_PWM)
+        )
+        if not ok: return self._abort()
+
+        # Phase 5: Return
+        log('>>> PHASE 5: Return Home')
+        ok = self._arm_move('Home',      HOME,       moving_ms=2000, accel_ms=300)
 
         if not ok:
-            self.get_logger().error('Sequence aborted.')
-            return
+            return self._abort()
         self.get_logger().info('=== Pick-and-place DONE ===')
 
 
