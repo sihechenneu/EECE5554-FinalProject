@@ -4,11 +4,27 @@ ROS 2 Python package for direct joint control of the PincherX-100 (px100) arm vi
 
 ## Prerequisites
 
-The Interbotix XS SDK driver must be running before any node in this package is launched:
+### 1. Install system dependencies
+
+```bash
+sudo apt-get install -y ros-jazzy-dynamixel-sdk
+```
+
+### 2. Build the Interbotix SDK (first time only)
+
+```bash
+cd /proj_ws
+colcon build --packages-up-to interbotix_xsarm_control --symlink-install --merge-install
+source install/setup.bash
+```
+
+### 3. Launch the XS SDK driver
+
+The driver must be running before any node in this package is launched:
 
 ```bash
 source install/setup.bash
-ros2 launch interbotix_xsarm_control xsarm_control.launch.py robot_model:=px100
+ros2 launch interbotix_xsarm_control xsarm_control.launch.py robot_model:=px100 robot_port:=/dev/ttyUSB0 use_rviz:=false
 ```
 
 This starts the `xs_sdk` node which connects to the physical arm over USB and exposes:
@@ -107,10 +123,12 @@ The sequence aborts at the first failure; each step logs `OK` or `FAILED`/`timed
 **Tuning waypoints** — edit the constants at the top of `pick_and_place.py`:
 
 ```python
-REACH      = [ 0.00, -0.50,  0.50,  0.50]   # arm extended toward object
+HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
+REACH      = [ 0.00, -0.35,  0.30,  0.30]   # arm extended toward object
 LOWER      = [ 0.00, -1.00,  1.20,  0.80]   # gripper near ground
-ROTATE     = [ 2.62, -0.50,  0.50,  0.50]   # ≈150° waist rotation
-PLACE_HIGH = [ 2.62, -0.30,  0.30,  0.30]   # over bag opening
+LIFT       = [ 0.00, -0.30,  0.30,  0.30]   # clear of ground with object
+ROTATE     = [ 2.22, -0.30,  0.30,  0.30]   # ≈127° toward trash bag
+PLACE_HIGH = [ 2.22, -0.20,  0.20,  0.20]   # over bag opening
 
 GRIPPER_OPEN_PWM  =  350    # PWM effort to open
 GRIPPER_CLOSE_PWM = -350    # PWM effort to close
@@ -145,6 +163,8 @@ arm_planner nodes
 **Arm not moving / timed out:**
 - Verify joint states are publishing: `ros2 topic echo /px100/joint_states`
 - Check that torque is enabled: motors should hold position when powered
+- The PX100 servos settle with ~0.04–0.07 rad error under gravity.
+  If moves time out at rest, increase `POSITION_TOLERANCE` (default 0.10 rad) in `pick_and_place.py`
 - Increase `SETTLE_TIMEOUT` in source if the arm is moving slowly
 
 **`install` directory layout error during build:**
