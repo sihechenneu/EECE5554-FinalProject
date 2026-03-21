@@ -11,6 +11,7 @@ from launch.actions import (
     LogInfo,
     TimerAction,
     RegisterEventHandler,
+    ExecuteProcess,
     EmitEvent,
 )
 from launch.event_handlers import OnProcessExit
@@ -41,20 +42,10 @@ def generate_launch_description():
     _this_dir = os.path.dirname(os.path.realpath(__file__))
     _cfg = os.path.join(_this_dir, '..', 'config')
 
-    # Custom robot params: power_saver: false so turtlebot4_node does NOT call
-    # oakd/stop_camera and interfere with our custom OAK-D launch.
     _custom_robot_yaml = os.path.join(_cfg, 'robot.yaml')
-
-    # Custom Nav2 params: reduced costmap frequencies, obstacle_layer instead of
-    # voxel_layer, fake_depth_scan observation source for door threshold detection.
     _custom_nav2_yaml = os.path.join(_cfg, 'nav2.yaml')
-
-    # Custom SLAM params: coarser resolution and lower update rates to reduce RAM/CPU.
     _custom_slam_yaml = os.path.join(_cfg, 'slam.yaml')
 
-    # -------------------------------------------------------------------------
-    # TurtleBot4 base parameter file
-    # -------------------------------------------------------------------------
     param_file_cmd = DeclareLaunchArgument(
         'param_file',
         default_value=_custom_robot_yaml,
@@ -69,9 +60,6 @@ def generate_launch_description():
         convert_types=True,
     )
 
-    # -------------------------------------------------------------------------
-    # Global System Crash Monitor
-    # -------------------------------------------------------------------------
     def shutdown_on_crash(event, context):
         if event.returncode != 0 and event.returncode is not None:
             return [
@@ -84,9 +72,6 @@ def generate_launch_description():
         OnProcessExit(on_exit=shutdown_on_crash)
     )
 
-    # -------------------------------------------------------------------------
-    # TurtleBot4 modules (all standard modules EXCEPT the stock OAK-D camera)
-    # -------------------------------------------------------------------------
     robot_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             PathJoinSubstitution([pkg_tb4_bringup, 'launch', 'robot.launch.py'])
@@ -96,8 +81,6 @@ def generate_launch_description():
             ('param_file', namespaced_param_file),
         ],
     )
-
-    # joy_teleop omitted — no joystick connected; autonomous operation only.
 
     rplidar_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -114,209 +97,6 @@ def generate_launch_description():
         launch_arguments=[('model', 'standard')],
     )
 
-    # -------------------------------------------------------------------------
-    # SLAM — builds the map the moment the LiDAR scan comes in
-    # Delayed 18.0s to let base + Lidar + Create3 USB0 bridge discover DDS
-    # -------------------------------------------------------------------------
-    slam_launch = TimerAction(
-        period=18.0,
-        actions=[
-            LogInfo(msg='[system] Starting SLAM (slam_toolbox async)...'),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(
-                    PathJoinSubstitution([pkg_tb4_nav, 'launch', 'slam.launch.py'])
-                ),
-                launch_arguments=[
-                    ('use_sim_time', 'false'),
-                    ('sync', 'false'),
-                    ('params', _custom_slam_yaml),   # coarser res + lower update rates
-                ],
-            ),
-        ],
-    )
-
-    # -------------------------------------------------------------------------
-    # Nav2 — needs SLAM's /map, so give SLAM 2 s to publish the first map tile
-    # -------------------------------------------------------------------------
-    nav2_launch = TimerAction(
-        period=20.0,
-        actions=[
-            LogInfo(msg='[system] Starting Nav2 navigation stack...'),
-            GroupAction(
-                actions=[
-                    SetParameter(name='bond_timeout', value=60.0),
-                    IncludeLaunchDescription(
-                        PythonLaunchDescriptionSource(
-                            PathJoinSubstitution([pkg_tb4_nav, 'launch', 'nav2.launch.py'])
-                        ),
-                        launch_arguments=[
-                            ('use_sim_time', 'false'),
-                            ('params_file', _custom_nav2_yaml),  # reduced frequencies + fake_depth_scan
-                        ],
-                    ),
-                ]
-            )
-        ],
-    )
-
-    # -------------------------------------------------------------------------
-    # m-explore — frontier exploration; needs Nav2 online, so delayed 15 s
-    # Responds to /explore/resume (Bool) published by the mission state machine
-    # -------------------------------------------------------------------------
-    explore_node = TimerAction(
-        period=40.0,
-        actions=[
-            LogInfo(msg='[system] Starting frontier explorer (m-explore)...'),
-            Node(
-                package='explore_lite',
-                executable='explore',
-                name='explore_node',
-                output='screen',
-                parameters=[
-                    os.path.join(pkg_explore, 'config', 'params.yaml'),
-                    {'use_sim_time': False},
-                ],
-                remappings=[('/tf', 'tf'), ('/tf_static', 'tf_static')],
-            ),
-        ],
-    )
-
-    # -------------------------------------------------------------------------
-    # Custom OAK-D + on-device YOLO camera (replaces stock oakd.launch.py)
-    # Delayed 25 s: Nav2 + SLAM all settle first, leaving maximum
-    # USB bandwidth and CPU headroom for the DepthAI pipeline init.
-    # -------------------------------------------------------------------------
-    oakd_yolo_launch = TimerAction(
-        period=25.0,
-        actions=[
-            LogInfo(msg='[system] Starting OAK-D with YOLO configuration...'),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(
-                    PathJoinSubstitution([pkg_oakd_bringup, 'launch', 'camera.launch.py'])
-                ),
-            ),
-            LogInfo(msg='[system] Starting ground_projection (depth to LaserScan)...'),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(
-                    PathJoinSubstitution([pkg_ground_projection, 'launch', 'ground_projection.launch.py'])
-                ),
-            ),
-        ],
-    )
-
-    # -------------------------------------------------------------------------
-    # Camera TF override — corrects the OAK-D position after physical relocation.
-    # Uses a static_transform_publisher to override shell_link → oakd_camera_bracket.
-    # Edit default values in camera_tf_override.launch.py to match measurements.
-    # -------------------------------------------------------------------------
-    camera_tf_override = TimerAction(
-        period=25.0,
-        actions=[
-            LogInfo(msg='[system] Starting camera_tf_override...'),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(
-                    os.path.join(_this_dir, 'camera_tf_override.launch.py')
-                ),
-            )
-        ]
-    )
-
-    # -------------------------------------------------------------------------
-    # pointcloud_to_laserscan — slices OAK-D stereo point cloud at floor level
-    # to detect door thresholds/frames that the 2-D LiDAR cannot see.
-    # min_height / max_height target the door-frame band relative to the camera.
-    # Published to /camera_scan.  Started 5 s after the camera.
-    # -------------------------------------------------------------------------
-    # camera_scan_node = TimerAction(
-    #     period=30.0,
-    #     actions=[
-    #         LogInfo(msg='[system] Starting pointcloud_to_laserscan (door threshold detector)...'),
-    #         Node(
-    #             package='pointcloud_to_laserscan',
-    #             executable='pointcloud_to_laserscan_node',
-    #             name='pointcloud_to_laserscan',
-    #             output='screen',
-    #             remappings=[
-    #                 ('cloud_in', '/oakd/stereo/points'),
-    #                 ('scan', '/camera_scan'),
-    #             ],
-    #             parameters=[{
-    #                 # Height band (m) relative to the camera optical frame.
-    #                 # Adjust these to slice exactly through the door-frame band.
-    #                 # Example: camera at 0.25 m above floor → frame at floor
-    #                 #   min_height ≈ -0.27  (just below floor relative to cam)
-    #                 #   max_height ≈ -0.22  (2-3 cm above floor relative to cam)
-    #                 'min_height': -0.27,
-    #                 'max_height': -0.22,
-    #                 'angle_min': -1.0472,   # -60 deg — OAK-D H-FOV is ~73°
-    #                 'angle_max':  1.0472,   #  60 deg
-    #                 'angle_increment': 0.0087,  # ~0.5° resolution
-    #                 'scan_time': 0.1,
-    #                 'range_min': 0.3,
-    #                 'range_max': 3.0,
-    #                 'target_frame': 'base_link',
-    #                 'use_inf': True,
-    #             }],
-    #         ),
-    #     ],
-    # )
-
-    # -------------------------------------------------------------------------
-    # Scan merger — merges RPLidar /scan + camera /camera_scan into a single
-    # /merged_scan topic for SLAM and Nav2.  Custom node in the core package
-    # (replaces ira_laser_tools which is not available for Jazzy).
-    # Delayed so both scan sources are live.
-    # -------------------------------------------------------------------------
-    # scan_merger_node = TimerAction(
-    #     period=32.0,
-    #     actions=[
-    #         LogInfo(msg='[system] Starting scan merger (LiDAR + camera → /merged_scan)...'),
-    #         Node(
-    #             package='core',
-    #             executable='scan_merger',
-    #             name='scan_merger',
-    #             output='screen',
-    #             parameters=[{
-    #                 'destination_frame': 'base_link',
-    #                 'scan_topics': ['/scan', '/camera_scan'],
-    #                 'output_topic': '/merged_scan',
-    #                 'angle_min': -3.14159,
-    #                 'angle_max':  3.14159,
-    #                 'angle_increment': 0.0058,
-    #                 'scan_time': 0.1,
-    #                 'range_min': 0.1,
-    #                 'range_max': 12.0,
-    #             }],
-    #         ),
-    #     ],
-    # )
-
-    # -------------------------------------------------------------------------
-    # Spatial calculator — lifts OAK-D 3D detections to /yolo/spatial_detections
-    # Mission nodes — started after camera is confirmed live
-    # -------------------------------------------------------------------------
-    camera_dependent_nodes = TimerAction(
-        period=35.0,
-        actions=[
-            LogInfo(msg='[system] Starting mission nodes...'),
-            Node(
-                package='core',
-                executable='mission_state_machine',
-                name='mission_state_machine',
-                output='screen',
-            ),
-            Node(
-                package='core',
-                executable='px100_arm_controller',
-                name='px100_arm_controller',
-                output='screen',
-            ),
-        ],
-    )
-
-    # -------------------------------------------------------------------------
-    # Assemble the full launch description
-    # -------------------------------------------------------------------------
     tb4_actions = [
         PushRosNamespace(namespace),
         robot_launch,
@@ -336,26 +116,170 @@ def generate_launch_description():
             )
         )
 
+    # -------------------------------------------------------------------------
+    # STAGE 1: Wait for /odom
+    # -------------------------------------------------------------------------
+    wait_for_odom = ExecuteProcess(
+        cmd=['/bin/bash', '-c', 'echo "Waiting for /odom to physically appear..."; while ! ros2 topic type /odom > /dev/null 2>&1; do sleep 1; done; echo "/odom detected!"'],
+        output='screen'
+    )
+
+    # -------------------------------------------------------------------------
+    # STAGE 2: Start SLAM, wait for /map
+    # -------------------------------------------------------------------------
+    slam_actions = [
+        LogInfo(msg='[system] /odom detected! Starting SLAM...'),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                PathJoinSubstitution([pkg_tb4_nav, 'launch', 'slam.launch.py'])
+            ),
+            launch_arguments=[
+                ('use_sim_time', 'false'),
+                ('sync', 'false'),
+                ('params', _custom_slam_yaml),
+            ],
+        ),
+    ]
+
+    wait_for_map = ExecuteProcess(
+        cmd=['/bin/bash', '-c',
+             'echo "Waiting for /map topic AND map TF frame..."; '
+             'while ! ros2 topic type /map > /dev/null 2>&1; do sleep 1; done; '
+             'echo "/map topic detected, waiting for TF frame..."; '
+             'while ! ros2 run tf2_ros tf2_echo map odom --wait-for-transform 1.0 2>&1 | grep -q "Translation"; do sleep 1; done; '
+             'echo "map TF frame is live!"'],
+        output='screen'
+    )
+
+    # -------------------------------------------------------------------------
+    # STAGE 3: Start Nav2, wait for /navigate_to_pose
+    # -------------------------------------------------------------------------
+    nav2_actions = [
+        LogInfo(msg='[system] /map detected! Starting Nav2...'),
+        GroupAction(
+            actions=[
+                SetParameter(name='bond_timeout', value=60.0),
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(
+                        PathJoinSubstitution([pkg_tb4_nav, 'launch', 'nav2.launch.py'])
+                    ),
+                    launch_arguments=[
+                        ('use_sim_time', 'false'),
+                        ('params_file', _custom_nav2_yaml),
+                    ],
+                ),
+            ]
+        )
+    ]
+
+    wait_for_nav2 = ExecuteProcess(
+        cmd=['/bin/bash', '-c', 'echo "Waiting for /navigate_to_pose action server..."; while ! ros2 action list 2>/dev/null | grep "/navigate_to_pose" > /dev/null; do sleep 1; done; echo "/navigate_to_pose detected!"'],
+        output='screen'
+    )
+
+    # -------------------------------------------------------------------------
+    # STAGE 5: Start Mission Nodes (Explore + Machine)
+    # -------------------------------------------------------------------------
+    mission_actions = [
+        LogInfo(msg='[system] Camera is online! Starting frontier explorer...'),
+        Node(
+            package='explore_lite',
+            executable='explore',
+            name='explore_node',
+            output='screen',
+            parameters=[
+                os.path.join(pkg_explore, 'config', 'params.yaml'),
+                {'use_sim_time': False},
+            ],
+            remappings=[('/tf', 'tf'), ('/tf_static', 'tf_static')],
+        ),
+        TimerAction(
+            period=10.0,
+            actions=[
+                LogInfo(msg='[system] System settled. Starting core orchestrators...'),
+                Node(
+                    package='core',
+                    executable='mission_state_machine',
+                    name='mission_state_machine',
+                    output='screen',
+                ),
+                Node(
+                    package='core',
+                    executable='px100_arm_controller',
+                    name='px100_arm_controller',
+                    output='screen',
+                ),
+            ]
+        )
+    ]
+
+    # -------------------------------------------------------------------------
+    # STAGE 4: Start Camera, wait for OAK-D Neural Network
+    # -------------------------------------------------------------------------
+    camera_actions = [
+        LogInfo(msg='[system] Starting OAK-D with YOLO configuration...'),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                PathJoinSubstitution([pkg_oakd_bringup, 'launch', 'camera.launch.py'])
+            ),
+        ),
+        LogInfo(msg='[system] Starting ground_projection (depth to LaserScan)...'),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                PathJoinSubstitution([pkg_ground_projection, 'launch', 'ground_projection.launch.py'])
+            ),
+        ),
+        LogInfo(msg='[system] Starting camera_tf_override...'),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                os.path.join(_this_dir, 'camera_tf_override.launch.py')
+            ),
+        )
+    ]
+
+    wait_for_camera = ExecuteProcess(
+        cmd=['/bin/bash', '-c', 'echo "Waiting for OAK-D Neural Network AND Depth Projection..."; while ! (ros2 topic type /oakd/nn/spatial_detections > /dev/null 2>&1 && ros2 topic type /projected_depth_scan > /dev/null 2>&1); do sleep 1; done; echo "/oakd/nn/spatial_detections and /projected_depth_scan detected!"'],
+        output='screen'
+    )
+
+    # -------------------------------------------------------------------------
+    # Assemble
+    # -------------------------------------------------------------------------
     ld = LaunchDescription()
     ld.add_action(crash_handler)
     ld.add_action(param_file_cmd)
 
-    ld.add_action(LogInfo(msg='[system] ===== Autonomous Trash Collection System ====='))
-    ld.add_action(LogInfo(msg='[system] Step 1/4 — Starting TurtleBot4 base modules (robot, LiDAR, description, teleop)'))
+    ld.add_action(LogInfo(msg='[system] ===== Deterministic Action Launch System ====='))
+    
     ld.add_action(GroupAction(tb4_actions))
+    ld.add_action(wait_for_odom)
 
-    ld.add_action(LogInfo(msg='[system] Step 2/4 — SLAM + Nav2 will start in 8-10 s (SD Card read)'))
-    ld.add_action(slam_launch)
-    ld.add_action(nav2_launch)
+    ld.add_action(RegisterEventHandler(
+        OnProcessExit(
+            target_action=wait_for_odom,
+            on_exit=slam_actions + [wait_for_map]
+        )
+    ))
 
-    ld.add_action(LogInfo(msg='[system] Step 3/4 — OAK-D vision stack will start in 25 s'))
-    ld.add_action(oakd_yolo_launch)
-    ld.add_action(camera_tf_override)
-    # ld.add_action(camera_scan_node)
-    # ld.add_action(scan_merger_node)
+    ld.add_action(RegisterEventHandler(
+        OnProcessExit(
+            target_action=wait_for_map,
+            on_exit=camera_actions + [wait_for_camera]
+        )
+    ))
 
-    ld.add_action(LogInfo(msg='[system] Step 4/4 — Mission nodes & explorer start t=35-40 s'))
-    ld.add_action(camera_dependent_nodes)
-    ld.add_action(explore_node)
+    ld.add_action(RegisterEventHandler(
+        OnProcessExit(
+            target_action=wait_for_camera,
+            on_exit=nav2_actions + [wait_for_nav2]
+        )
+    ))
+
+    ld.add_action(RegisterEventHandler(
+        OnProcessExit(
+            target_action=wait_for_nav2,
+            on_exit=mission_actions
+        )
+    ))
 
     return ld
