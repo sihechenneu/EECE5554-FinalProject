@@ -11,12 +11,8 @@
     rgb:
       i_board_socket_id: 0
       i_fps: 10.0
-      i_width: 640
-      i_height: 360
       i_interleaved: false
       i_max_q_size: 2              # Was 10 — only keep the latest frame
-      i_preview_width: 320
-      i_preview_height: 240
       i_enable_preview: true
       i_low_bandwidth: true
       i_keep_preview_aspect_ratio: true
@@ -24,8 +20,6 @@
       i_resolution: '1080P'
     stereo:
       i_publish_topic: true        # Depth required by depth_to_scan_node
-      i_width: 320
-      i_height: 240
       i_fps: 10.0
       i_max_q_size: 2              # Only keep the latest depth frame
       i_align_depth: true
