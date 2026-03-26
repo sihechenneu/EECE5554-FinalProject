@@ -37,10 +37,10 @@ ARM_JOINTS = ['waist', 'shoulder', 'elbow', 'wrist_angle']
 HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
 REACH      = [ 0.00,  0.45,  0.25,  0.05]   # arm extended toward object
 # LOWER      = [ 0.00, -1.00,  1.20,  0.80]   # gripper near ground
-LOWER      = [ 0.00,  0.95,  0.50,  0.10]   # gripper near ground
+LOWER      = [ 0.00,  1.05,  0.40,  0.10]   # gripper near ground
 LIFT       = [ 0.00, -0.50,  0.40,  0.10]   # raise arm above mount board
-ROTATE     = [ -2.22, -0.50,  0.55,  0.10]   # rotated, still raised high
-PLACE_HIGH = [ -2.22, -0.70,  0.30,  0.25]   # gripper raised above home level
+ROTATE     = [ -2.92, -0.90,  0.25,  0.10]   # rotated, still raised high
+PLACE_HIGH = [ -3.62, -0.90,  0.20,  0.15]   # gripper raised above home level
 
 # HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
 # REACH      = [ 0.00, -0.20,  0.20,  0.20]   # slight forward extend
@@ -51,9 +51,9 @@ PLACE_HIGH = [ -2.22, -0.70,  0.30,  0.25]   # gripper raised above home level
 
 # Gripper commands (PWM effort)
 GRIPPER_OPEN_PWM  =  380
-GRIPPER_CLOSE_PWM = -300
+GRIPPER_CLOSE_PWM = -380
 
-POSITION_TOLERANCE = 0.10   # rad
+POSITION_TOLERANCE = 0.35   # rad
 SETTLE_TIMEOUT     = 8.0    # seconds
 GRIPPER_DELAY      = 3.0    # seconds to let gripper finish
 GRIP_SETTLE_DELAY  = 1.5    # seconds to pause before grip/release
@@ -176,19 +176,30 @@ class PickAndPlace(Node):
     # ── sequence ─────────────────────────────────────────────────────────
 
     def run(self):
-        self._torque_on()
+        mode_cli = self.create_client(OperatingModes, 'set_operating_modes')
+        mode_cli.wait_for_service(timeout_sec=5.0)
+
+        # Set waist to extended position mode (multi-turn, allows beyond ±π)
+        req = OperatingModes.Request()
+        req.cmd_type = 'single'
+        req.name = 'waist'
+        req.mode = 'ext_position'
+        req.profile_type = 'time'
+        req.profile_velocity = 2000
+        req.profile_acceleration = 300
+        self._call_sync(mode_cli, req)
 
         # Set gripper to PWM mode for effort-based grasping
-        mode_cli = self.create_client(OperatingModes, 'set_operating_modes')
-        if mode_cli.wait_for_service(timeout_sec=5.0):
-            req = OperatingModes.Request()
-            req.cmd_type = 'single'
-            req.name = 'gripper'
-            req.mode = 'pwm'
-            req.profile_type = 'velocity'
-            req.profile_velocity = 0
-            req.profile_acceleration = 0
-            self._call_sync(mode_cli, req)
+        req = OperatingModes.Request()
+        req.cmd_type = 'single'
+        req.name = 'gripper'
+        req.mode = 'pwm'
+        req.profile_type = 'velocity'
+        req.profile_velocity = 0
+        req.profile_acceleration = 0
+        self._call_sync(mode_cli, req)
+
+        self._torque_on()
 
         log = self.get_logger().info
         log('=== Pick-and-place START ===')
@@ -219,10 +230,11 @@ class PickAndPlace(Node):
             self._arm_move('Rotate',    ROTATE,     moving_ms=2000, accel_ms=300)
         )
         if not ok: return self._abort()
+        time.sleep(2.0)  # let arm fully settle after rotation
 
         # Phase 4: Place
         log('>>> PHASE 4: Place and release')
-        ok = self._arm_move('PlaceHigh', PLACE_HIGH, moving_ms=2500, accel_ms=500)
+        ok = self._arm_move('PlaceHigh', PLACE_HIGH, moving_ms=3000, accel_ms=500)
         if not ok: return self._abort()
         time.sleep(GRIP_SETTLE_DELAY)
         ok = self._grip('Release', GRIPPER_OPEN_PWM)
