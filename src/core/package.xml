@@ -8,6 +8,7 @@
   <license>TODO: License declaration</license>
 
   <depend>rclpy</depend>
+  <depend>python3-scipy</depend>
   <depend>vision_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>nav2_msgs</depend>

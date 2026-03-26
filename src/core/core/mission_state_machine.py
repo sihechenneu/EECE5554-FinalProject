@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 import rclpy
+import rclpy.time
 from rclpy.node import Node
 from rclpy.action import ActionClient
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.duration import Duration
+
+import tf2_ros
 
 from std_msgs.msg import Bool
 from sensor_msgs.msg import BatteryState
@@ -87,6 +91,10 @@ class MissionStateMachine(Node):
         self.pickup_client = ActionClient(self, PickUp, 'pickup_trash', callback_group=self.cb_group)
         self.undock_client = ActionClient(self, Undock, 'undock', callback_group=self.cb_group)
         self.dock_client = ActionClient(self, Dock, 'dock', callback_group=self.cb_group)
+
+        # TF listener — used to guard nav goals until map->base_link is fresh
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         
         # State variables
         self.target_position = None
@@ -133,7 +141,7 @@ class MissionStateMachine(Node):
                     self.filter.add_detection(time.time(), x, y, z)
                     stable_pos = self.filter.get_stable_target()
 
-                    if stable_pos is not None and not self.action_in_progress:
+                    if stable_pos is not None:
                         self.get_logger().info(
                             f'Target locked at ({stable_pos[0]:.2f}, '
                             f'{stable_pos[1]:.2f}, {stable_pos[2]:.2f}) m — '
@@ -224,18 +232,26 @@ class MissionStateMachine(Node):
                 
         elif self.state == MainState.PATROL:
             if not self.action_in_progress and self.map_data is not None:
-                # Find all known completely free obstacle grid cells (value == 0)
                 width = self.map_data.info.width
+                height = self.map_data.info.height
                 origin_x = self.map_data.info.origin.position.x
                 origin_y = self.map_data.info.origin.position.y
                 res = self.map_data.info.resolution
-                
-                free_indices = [i for i, val in enumerate(self.map_data.data) if val == 0]
-                if not free_indices:
-                    self.get_logger().warn("Map has zero free cells! Cannot patrol.")
+                grid = np.array(self.map_data.data, dtype=np.int8).reshape(height, width)
+
+                # Only pick cells where the cell AND all 8 neighbours are free (==0).
+                # This avoids sending goals into walls or unknown space near frontiers.
+                free_mask = (grid == 0)
+                # Erode: a cell is safe only if every neighbour is also free
+                from scipy.ndimage import binary_erosion
+                safe_mask = binary_erosion(free_mask, iterations=3)  # ~3 cells = 0.18 m clearance
+                safe_indices = np.flatnonzero(safe_mask)
+
+                if len(safe_indices) == 0:
+                    self.get_logger().warn("No safe patrol cells found — waiting for map.")
                     return
-                    
-                target_idx = random.choice(free_indices)
+
+                target_idx = int(random.choice(safe_indices))
                 gx = (target_idx % width) * res + origin_x
                 gy = (target_idx // width) * res + origin_y
                 
@@ -251,7 +267,10 @@ class MissionStateMachine(Node):
                     self.get_logger().warn("Nav2 server not ready — retrying next tick.")
                     self.action_in_progress = False
                     return
-                # If patrol goal succeeds or fails, instantly pick another random PATROL node
+                if not self._tf_map_ready():
+                    self.get_logger().warn("TF map->base_link stale — retrying next tick.")
+                    self.action_in_progress = False
+                    return
                 self._send_nav_goal(goal_msg, MainState.PATROL, MainState.PATROL)
                 
         elif self.state == MainState.APPROACH:
@@ -268,6 +287,10 @@ class MissionStateMachine(Node):
                 self.get_logger().info("Sending nav goal to approach target...")
                 if not self.nav_client.server_is_ready():
                     self.get_logger().warn("Nav2 server not ready — retrying next tick.")
+                    self.action_in_progress = False
+                    return
+                if not self._tf_map_ready():
+                    self.get_logger().warn("TF map->base_link stale — retrying next tick.")
                     self.action_in_progress = False
                     return
                 self._send_nav_goal(goal_msg, MainState.PICK_UP, MainState.EXPLORE)
@@ -299,6 +322,10 @@ class MissionStateMachine(Node):
                 self.get_logger().info("Navigating to designated trash deposit zone...")
                 if not self.nav_client.server_is_ready():
                     self.get_logger().warn("Nav2 server not ready — retrying next tick.")
+                    self.action_in_progress = False
+                    return
+                if not self._tf_map_ready():
+                    self.get_logger().warn("TF map->base_link stale — retrying next tick.")
                     self.action_in_progress = False
                     return
                 self._send_nav_goal(goal_msg, MainState.EXPLORE, MainState.EXPLORE)
@@ -339,6 +366,17 @@ class MissionStateMachine(Node):
     def _undock_result_callback(self, future):
         self.get_logger().info('Undocking complete. Starting exploration.')
         self.transition_to(MainState.EXPLORE)
+
+    def _tf_map_ready(self):
+        """Return True only if a fresh map->base_link transform is available.
+        Guards nav goals from being sent during the TF gap right after undocking."""
+        try:
+            self.tf_buffer.lookup_transform(
+                'map', 'base_link', rclpy.time.Time(), Duration(seconds=0.5)
+            )
+            return True
+        except Exception:
+            return False
 
     def _send_nav_goal(self, goal_msg, next_state_on_success, next_state_on_fail):
         future = self.nav_client.send_goal_async(goal_msg)

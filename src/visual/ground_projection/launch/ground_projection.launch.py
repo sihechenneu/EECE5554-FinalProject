@@ -19,7 +19,7 @@ def generate_launch_description():
                 'scan_time': 0.1,
                 'range_min': 0.1,
                 'range_max': 1.0,
-                'downsample_step': 3,
+                'downsample_step': 2,   # depth is now 640x640; step=2 → 320x320 effective
                 'min_points_per_bin': 3
             }]
         )
