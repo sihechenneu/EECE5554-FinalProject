@@ -60,8 +60,19 @@ def generate_launch_description():
         convert_types=True,
     )
 
+    # Processes that are known to crash and auto-restart, or exit intentionally
+    CRASH_IGNORE_SUBSTRINGS = ['create3_republisher', 'wait_for', 'tf2_echo']
+
     def shutdown_on_crash(event, context):
         if event.returncode != 0 and event.returncode is not None:
+            # Check if this is a process we should ignore
+            proc_name = getattr(event, 'action', None)
+            cmd_str = str(getattr(proc_name, 'cmd', '')) if proc_name else ''
+            for ignore in CRASH_IGNORE_SUBSTRINGS:
+                if ignore in cmd_str:
+                    return [
+                        LogInfo(msg=f'[system] Process (PID {event.pid}) exited with code {event.returncode} — ignored (recoverable).')
+                    ]
             return [
                 LogInfo(msg=f'[system] FATAL ERROR: Process (PID {event.pid}) died with exit code {event.returncode}. Shutting down entire system.'),
                 EmitEvent(event=Shutdown(reason=f'Process crashed with code {event.returncode}'))
@@ -120,7 +131,12 @@ def generate_launch_description():
     # STAGE 1: Wait for /odom
     # -------------------------------------------------------------------------
     wait_for_odom = ExecuteProcess(
-        cmd=['/bin/bash', '-c', 'echo "Waiting for /odom to physically appear..."; while ! ros2 topic type /odom > /dev/null 2>&1; do sleep 1; done; echo "/odom detected!"'],
+        cmd=['/bin/bash', '-c',
+             'echo "Waiting for /odom and /scan to physically appear..."; '
+             'while ! ros2 topic type /odom > /dev/null 2>&1; do sleep 1; done; '
+             'echo "/odom detected, waiting for /scan..."; '
+             'while ! ros2 topic type /scan > /dev/null 2>&1; do sleep 1; done; '
+             'echo "/odom and /scan detected!"'],
         output='screen'
     )
 
@@ -135,7 +151,7 @@ def generate_launch_description():
             ),
             launch_arguments=[
                 ('use_sim_time', 'false'),
-                ('sync', 'false'),
+                ('sync', 'true'),
                 ('params', _custom_slam_yaml),
             ],
         ),

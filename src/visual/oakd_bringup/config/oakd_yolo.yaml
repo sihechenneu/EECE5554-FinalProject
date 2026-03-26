@@ -23,7 +23,9 @@
       i_fps: 10.0
       i_max_q_size: 2              # Only keep the latest depth frame
       i_align_depth: true
-      i_enable_decimation_filter: true
+      i_output_size: "640x640"     # Match RGB preview (YOLO blob input) so depth pixels
+                                   # correspond 1:1 with detection bboxes
+      i_enable_decimation_filter: false  # disabled — output size already controlled by i_output_size
       i_extended_disp: true
       i_subpixel: true
       i_lr_check: true
