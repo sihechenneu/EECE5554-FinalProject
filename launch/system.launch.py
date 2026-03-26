@@ -146,7 +146,8 @@ def generate_launch_description():
              'echo "Waiting for /map topic AND map TF frame..."; '
              'while ! ros2 topic type /map > /dev/null 2>&1; do sleep 1; done; '
              'echo "/map topic detected, waiting for TF frame..."; '
-             'while ! ros2 run tf2_ros tf2_echo map odom --wait-for-transform 1.0 2>&1 | grep -q "Translation"; do sleep 1; done; '
+             'while ! timeout 3 ros2 run tf2_ros tf2_echo map odom 2>&1 '
+             '| grep -q "Translation"; do sleep 1; done; '
              'echo "map TF frame is live!"'],
         output='screen'
     )
