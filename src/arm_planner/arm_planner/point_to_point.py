@@ -10,6 +10,7 @@ Run:
     ros2 run arm_planner point_to_point --ros-args -r __ns:=/px100 \
         -p joint_target_a:="[0.0, 0.0, 0.0, 0.0]" \
         -p joint_target_b:="[0.5, -0.3, 0.4, -0.2]"
+        0.0, 0.95, 0.50, 0.10
 
 Joint order: [waist, shoulder, elbow, wrist_angle]  (radians)
 """
@@ -35,7 +36,7 @@ HOME    = [0.0,  0.0,   0.0,    0.0]
 SLEEP   = [0.0, -1.88,  1.5,    0.8]
 UPRIGHT = [0.0,  0.0,  -1.5708, 0.0]
 
-POSITION_TOLERANCE = 0.05   # rad
+POSITION_TOLERANCE = 0.15   # rad
 SETTLE_TIMEOUT     = 8.0    # seconds
 
 

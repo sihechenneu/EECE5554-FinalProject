@@ -35,11 +35,12 @@ ARM_JOINTS = ['waist', 'shoulder', 'elbow', 'wrist_angle']
 # PLACE_HIGH = [ 2.62, -0.30,  0.30,  0.30]   # over bag opening
 
 HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
-REACH      = [ 0.00, -0.35,  0.30,  0.30]   # arm extended toward object
-LOWER      = [ 0.00, -1.00,  1.20,  0.80]   # gripper near ground
-LIFT       = [ 0.00, -0.30,  0.30,  0.30]   # clear of ground with object
-ROTATE     = [ 2.22, -0.30,  0.30,  0.30]   # ≈150° toward trash bag
-PLACE_HIGH = [ 2.22, -0.20,  0.20,  0.20]   # over bag opening
+REACH      = [ 0.00,  0.45,  0.25,  0.05]   # arm extended toward object
+# LOWER      = [ 0.00, -1.00,  1.20,  0.80]   # gripper near ground
+LOWER      = [ 0.00,  0.95,  0.50,  0.10]   # gripper near ground
+LIFT       = [ 0.00, -0.50,  0.40,  0.10]   # raise arm above mount board
+ROTATE     = [ -2.22, -0.50,  0.55,  0.10]   # rotated, still raised high
+PLACE_HIGH = [ -2.22, -0.70,  0.30,  0.25]   # gripper raised above home level
 
 # HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
 # REACH      = [ 0.00, -0.20,  0.20,  0.20]   # slight forward extend
@@ -49,12 +50,13 @@ PLACE_HIGH = [ 2.22, -0.20,  0.20,  0.20]   # over bag opening
 # PLACE_HIGH = [ 0.50, -0.15,  0.15,  0.15]   # slight extend at rotated pos
 
 # Gripper commands (PWM effort)
-GRIPPER_OPEN_PWM  =  350
-GRIPPER_CLOSE_PWM = -350
+GRIPPER_OPEN_PWM  =  380
+GRIPPER_CLOSE_PWM = -300
 
 POSITION_TOLERANCE = 0.10   # rad
 SETTLE_TIMEOUT     = 8.0    # seconds
 GRIPPER_DELAY      = 3.0    # seconds to let gripper finish
+GRIP_SETTLE_DELAY  = 1.5    # seconds to pause before grip/release
 
 
 class PickAndPlace(Node):
@@ -203,9 +205,11 @@ class PickAndPlace(Node):
         log('>>> PHASE 2: Reach, lower, and grasp object')
         ok = (
             self._arm_move('Reach',     REACH,      moving_ms=1500, accel_ms=300)  and
-            self._arm_move('Lower',     LOWER,      moving_ms=2500, accel_ms=500)  and
-            self._grip    ('Close',     GRIPPER_CLOSE_PWM)
+            self._arm_move('Lower',     LOWER,      moving_ms=2500, accel_ms=500)
         )
+        if not ok: return self._abort()
+        time.sleep(GRIP_SETTLE_DELAY)
+        ok = self._grip('Close', GRIPPER_CLOSE_PWM)
         if not ok: return self._abort()
 
         # Phase 3: Transport
@@ -218,10 +222,10 @@ class PickAndPlace(Node):
 
         # Phase 4: Place
         log('>>> PHASE 4: Place and release')
-        ok = (
-            self._arm_move('PlaceHigh', PLACE_HIGH, moving_ms=2500, accel_ms=500)  and
-            self._grip    ('Release',   GRIPPER_OPEN_PWM)
-        )
+        ok = self._arm_move('PlaceHigh', PLACE_HIGH, moving_ms=2500, accel_ms=500)
+        if not ok: return self._abort()
+        time.sleep(GRIP_SETTLE_DELAY)
+        ok = self._grip('Release', GRIPPER_OPEN_PWM)
         if not ok: return self._abort()
 
         # Phase 5: Return
