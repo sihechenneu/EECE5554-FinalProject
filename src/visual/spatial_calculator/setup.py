@@ -20,6 +20,7 @@ setup(
     entry_points={
         'console_scripts': [
             'spatial_calculator = spatial_calculator.spatial_calculator_node:main',
+            'detection_marker = spatial_calculator.detection_marker_node:main',
         ],
     },
 )
