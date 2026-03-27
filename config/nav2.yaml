@@ -178,7 +178,7 @@ local_costmap:
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
-        observation_sources: scan projected_depth_scan
+        observation_sources: scan
         scan:
           topic: /scan
           max_obstacle_height: 2.0
@@ -189,16 +189,17 @@ local_costmap:
           raytrace_min_range: 0.0
           obstacle_max_range: 2.5
           obstacle_min_range: 0.0
-        projected_depth_scan:
-          topic: /projected_depth_scan
-          max_obstacle_height: 0.40
-          clearing: true
-          marking: true
-          data_type: "LaserScan"
-          raytrace_max_range: 1.0
-          raytrace_min_range: 0.0
-          obstacle_max_range: 1.0
-          obstacle_min_range: 0.0
+        # projected_depth_scan disabled — ground_projection node is temporarily off
+        # projected_depth_scan:
+        #   topic: /projected_depth_scan
+        #   max_obstacle_height: 0.40
+        #   clearing: true
+        #   marking: true
+        #   data_type: "LaserScan"
+        #   raytrace_max_range: 1.0
+        #   raytrace_min_range: 0.0
+        #   obstacle_max_range: 1.0
+        #   obstacle_min_range: 0.0
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true
@@ -346,19 +347,20 @@ collision_monitor:
       min_points: 6
       visualize: False
       enabled: True
-    observation_sources: ["scan", "projected_depth_scan"]
+    observation_sources: ["scan"]
     scan:
       type: "scan"
       topic: "/scan"
       min_height: 0.0
       max_height: 20.0
       enabled: True
-    projected_depth_scan:
-      type: "scan"
-      topic: "/projected_depth_scan"
-      min_height: 0.05            # was 0.0 — exclude floor returns from collision monitor
-      max_height: 0.40
-      enabled: True
+    # projected_depth_scan disabled — ground_projection node is temporarily off
+    # projected_depth_scan:
+    #   type: "scan"
+    #   topic: "/projected_depth_scan"
+    #   min_height: 0.05
+    #   max_height: 0.40
+    #   enabled: True
 
 docking_server:
   ros__parameters:

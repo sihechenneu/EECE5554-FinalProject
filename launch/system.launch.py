@@ -240,12 +240,12 @@ def generate_launch_description():
                 PathJoinSubstitution([pkg_oakd_bringup, 'launch', 'camera.launch.py'])
             ),
         ),
-        LogInfo(msg='[system] Starting ground_projection (depth to LaserScan)...'),
-        IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                PathJoinSubstitution([pkg_ground_projection, 'launch', 'ground_projection.launch.py'])
-            ),
-        ),
+        # LogInfo(msg='[system] Starting ground_projection (depth to LaserScan)...'),
+        # IncludeLaunchDescription(
+        #     PythonLaunchDescriptionSource(
+        #         PathJoinSubstitution([pkg_ground_projection, 'launch', 'ground_projection.launch.py'])
+        #     ),
+        # ),
         LogInfo(msg='[system] Starting camera_tf_override...'),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
@@ -255,7 +255,7 @@ def generate_launch_description():
     ]
 
     wait_for_camera = ExecuteProcess(
-        cmd=['/bin/bash', '-c', 'echo "Waiting for OAK-D Neural Network AND Depth Projection..."; while ! (ros2 topic type /oakd/nn/spatial_detections > /dev/null 2>&1 && ros2 topic type /projected_depth_scan > /dev/null 2>&1); do sleep 1; done; echo "/oakd/nn/spatial_detections and /projected_depth_scan detected!"'],
+        cmd=['/bin/bash', '-c', 'echo "Waiting for OAK-D Neural Network..."; while ! ros2 topic type /oakd/nn/spatial_detections > /dev/null 2>&1; do sleep 1; done; echo "/oakd/nn/spatial_detections detected!"'],
         output='screen'
     )
 
