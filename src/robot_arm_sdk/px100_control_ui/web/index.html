@@ -370,6 +370,7 @@
         <button type="button" data-preset="sleep">Sleep</button>
         <button type="button" data-preset="home">Home</button>
         <button type="button" data-preset="ready">Ready</button>
+        <button type="button" id="preGrepBtn" title="Move to Pre-Grep (shoulder -> elbow -> wrist_angle)">Pre-Grep</button>
       </div>
     </div>
   </div>
@@ -416,6 +417,55 @@
       home: [0, 0, 0, 0, 0],
       ready: [0, -0.5, 0.8, 0.4, 0]
     };
+
+    function sleep(ms) {
+      return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    async function waitForJoint(name, target, toleranceRad = 0.05, timeoutMs = 4500) {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const actual = actualJointValues[name];
+        if (actual != null && Math.abs(actual - target) <= toleranceRad) return true;
+        await sleep(100);
+      }
+      return false;
+    }
+
+    async function moveJointSingleTo(name, targetRad) {
+      // Keep UI in sync immediately (state will catch up shortly after).
+      jointValues[name] = targetRad;
+      lastCommandTimePerJoint[name] = Date.now();
+      const span = document.querySelector(`.joint-value[data-joint="${name}"]`);
+      if (span) span.textContent = Number(targetRad).toFixed(3);
+      await API.jointSingle(name, targetRad);
+    }
+
+    async function applyPreGrepPose() {
+      // Pose setpoints (radians).
+      const pose = {
+        waist: 0.000,
+        shoulder: 1.015,
+        elbow: -0.554,
+        wrist_angle: 0.787,
+      };
+
+      showError('');
+      // Move waist first to establish geometry, then follow the requested sequence.
+      await moveJointSingleTo('waist', pose.waist);
+      await sleep(50);
+
+      await moveJointSingleTo('shoulder', pose.shoulder);
+      await waitForJoint('shoulder', pose.shoulder, 0.06, 4500);
+      await sleep(50);
+
+      await moveJointSingleTo('elbow', pose.elbow);
+      await waitForJoint('elbow', pose.elbow, 0.06, 4500);
+      await sleep(50);
+
+      await moveJointSingleTo('wrist_angle', pose.wrist_angle);
+      await waitForJoint('wrist_angle', pose.wrist_angle, 0.06, 4500);
+    }
 
     function showError(msg) {
       const el = document.getElementById('error');
@@ -622,6 +672,10 @@
 
     document.querySelectorAll('[data-preset]').forEach(btn => {
       btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
+    });
+
+    document.getElementById('preGrepBtn').addEventListener('click', () => {
+      applyPreGrepPose().catch(err => showError(String(err || 'Pre-Grep failed')));
     });
 
     (async function init() {
