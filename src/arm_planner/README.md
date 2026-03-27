@@ -10,7 +10,25 @@ ROS 2 Python package for direct joint control of the PincherX-100 (px100) arm vi
 sudo apt-get install -y ros-jazzy-dynamixel-sdk
 ```
 
-### 2. Build the Interbotix SDK (first time only)
+### 2. Install Python dependencies
+
+The `pick_and_place` node uses Modern Robotics IK. Install the required packages:
+
+**In a Docker container (or any externally-managed Python environment):**
+
+```bash
+pip3 install --break-system-packages modern_robotics scipy
+sudo apt-get install -y ros-jazzy-tf-transformations
+```
+
+**On a native Ubuntu install:**
+
+```bash
+pip3 install modern_robotics scipy
+sudo apt-get install -y ros-jazzy-tf-transformations
+```
+
+### 3. Build the Interbotix SDK (first time only)
 
 ```bash
 cd /proj_ws
@@ -18,7 +36,7 @@ colcon build --packages-up-to interbotix_xsarm_control --symlink-install --merge
 source install/setup.bash
 ```
 
-### 3. Launch the XS SDK driver
+### 4. Launch the XS SDK driver
 
 The driver must be running before any node in this package is launched:
 
