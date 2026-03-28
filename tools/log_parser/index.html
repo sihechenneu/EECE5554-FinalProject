@@ -1,0 +1,975 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TurtleBot Log Parser</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg-primary: #0d1117;
+    --bg-secondary: #161b22;
+    --bg-tertiary: #21262d;
+    --bg-hover: #30363d;
+    --border: #30363d;
+    --border-focus: #58a6ff;
+    --text-primary: #e6edf3;
+    --text-secondary: #8b949e;
+    --text-muted: #6e7681;
+    --accent: #58a6ff;
+    --accent-glow: rgba(88,166,255,0.15);
+    --info: #3fb950;
+    --info-bg: rgba(63,185,80,0.08);
+    --warn: #d29922;
+    --warn-bg: rgba(210,153,34,0.08);
+    --error: #f85149;
+    --error-bg: rgba(248,81,73,0.08);
+    --debug: #8b949e;
+    --debug-bg: rgba(139,148,158,0.06);
+    --fatal: #ff7b72;
+    --fatal-bg: rgba(255,123,114,0.12);
+    --radius: 8px;
+    --shadow: 0 2px 8px rgba(0,0,0,0.3);
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    font-family: 'Inter', -apple-system, sans-serif;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  /* Header */
+  .header {
+    background: linear-gradient(135deg, #0d1117 0%, #161b22 100%);
+    border-bottom: 1px solid var(--border);
+    padding: 16px 24px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    backdrop-filter: blur(12px);
+  }
+  .header-icon {
+    width: 36px; height: 36px;
+    background: linear-gradient(135deg, var(--accent), #a371f7);
+    border-radius: 10px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px;
+    box-shadow: 0 0 20px rgba(88,166,255,0.2);
+  }
+  .header h1 {
+    font-size: 18px; font-weight: 600;
+    background: linear-gradient(135deg, var(--text-primary), var(--accent));
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .header .subtitle {
+    font-size: 12px; color: var(--text-secondary); margin-left: auto;
+  }
+
+  /* Layout */
+  .app { display: flex; flex-direction: column; height: calc(100vh - 69px); }
+
+  /* Upload Zone */
+  .upload-zone {
+    border: 2px dashed var(--border);
+    border-radius: var(--radius);
+    padding: 40px;
+    text-align: center;
+    margin: 16px 20px;
+    transition: all 0.3s ease;
+    cursor: pointer;
+    background: var(--bg-secondary);
+    position: relative;
+  }
+  .upload-zone.drag-over {
+    border-color: var(--accent);
+    background: var(--accent-glow);
+    box-shadow: 0 0 30px rgba(88,166,255,0.1);
+  }
+  .upload-zone.has-file { padding: 12px; }
+  .upload-zone .icon { font-size: 36px; margin-bottom: 12px; opacity: 0.6; }
+  .upload-zone h3 { font-size: 15px; font-weight: 500; margin-bottom: 4px; }
+  .upload-zone p { font-size: 13px; color: var(--text-secondary); }
+  .upload-zone input[type="file"] {
+    position: absolute; inset: 0; opacity: 0; cursor: pointer;
+  }
+  .upload-actions {
+    display: flex; align-items: center; gap: 12px; justify-content: center;
+    position: relative; z-index: 10;
+  }
+  .upload-actions .file-name {
+    font-family: 'JetBrains Mono', monospace; font-size: 13px;
+    color: var(--accent); font-weight: 500;
+  }
+  .upload-actions .line-count {
+    font-size: 12px; color: var(--text-secondary);
+    background: var(--bg-tertiary); padding: 2px 8px;
+    border-radius: 10px;
+  }
+  .btn-clear {
+    background: none; border: 1px solid var(--border); color: var(--text-secondary);
+    padding: 4px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
+    transition: all .2s;
+  }
+  .btn-clear:hover { border-color: var(--error); color: var(--error); }
+
+  .paste-toggle {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--text-secondary); cursor: pointer;
+    margin-top: 8px; background: none; border: none;
+    transition: color .2s;
+    position: relative; z-index: 10;
+  }
+  .paste-toggle:hover { color: var(--accent); }
+
+  .paste-area, .ssh-area {
+    display: none; margin: 0 20px 12px;
+  }
+  .paste-area.visible, .ssh-area.visible { display: block; }
+  .ssh-area input {
+    background: var(--bg-secondary); border: 1px solid var(--border); color: var(--text-primary);
+    border-radius: var(--radius); padding: 8px 12px; font-family: 'JetBrains Mono', monospace; font-size: 13px;
+    outline: none; transition: border-color .2s; outline: none;
+  }
+  .ssh-area input:focus { border-color: var(--border-focus); }
+  .paste-area textarea {
+    width: 100%;
+    height: 120px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text-primary);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    padding: 12px;
+    resize: vertical;
+    outline: none;
+    transition: border-color .2s;
+  }
+  .paste-area textarea:focus { border-color: var(--border-focus); }
+  .paste-area .paste-actions {
+    display: flex; gap: 8px; margin-top: 8px; justify-content: flex-end;
+  }
+
+  /* Buttons */
+  .btn {
+    padding: 6px 14px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    cursor: pointer;
+    transition: all .2s;
+    font-family: inherit;
+  }
+  .btn:hover { background: var(--bg-hover); border-color: var(--text-muted); }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:hover { background: #4c9aed; }
+
+  /* Filter Bar */
+  .filter-bar {
+    display: none;
+    padding: 12px 20px;
+    gap: 12px;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    background: var(--bg-secondary);
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+  .filter-bar.visible { display: flex; }
+
+  .filter-group { display: flex; flex-direction: column; gap: 4px; }
+  .filter-group label {
+    font-size: 11px; font-weight: 500; color: var(--text-secondary);
+    text-transform: uppercase; letter-spacing: 0.5px;
+  }
+  .filter-group select, .filter-group input {
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color .2s;
+  }
+  .filter-group select:focus, .filter-group input:focus {
+    border-color: var(--border-focus);
+  }
+  .filter-group select { min-width: 180px; }
+  .filter-group input[type="text"] { min-width: 200px; }
+  .filter-group input[type="datetime-local"] { min-width: 190px; }
+
+  /* Level toggles */
+  .level-toggles { display: flex; gap: 4px; }
+  .level-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: 'JetBrains Mono', monospace;
+    border: 1px solid var(--border);
+    background: var(--bg-tertiary);
+    cursor: pointer;
+    transition: all .2s;
+    opacity: 0.5;
+  }
+  .level-btn.active { opacity: 1; }
+  .level-btn[data-level="DEBUG"] { color: var(--debug); }
+  .level-btn[data-level="DEBUG"].active { background: var(--debug-bg); border-color: var(--debug); }
+  .level-btn[data-level="INFO"] { color: var(--info); }
+  .level-btn[data-level="INFO"].active { background: var(--info-bg); border-color: var(--info); }
+  .level-btn[data-level="WARN"] { color: var(--warn); }
+  .level-btn[data-level="WARN"].active { background: var(--warn-bg); border-color: var(--warn); }
+  .level-btn[data-level="ERROR"] { color: var(--error); }
+  .level-btn[data-level="ERROR"].active { background: var(--error-bg); border-color: var(--error); }
+  .level-btn[data-level="FATAL"] { color: var(--fatal); }
+  .level-btn[data-level="FATAL"].active { background: var(--fatal-bg); border-color: var(--fatal); }
+
+  /* Stats bar */
+  .stats-bar {
+    display: none;
+    padding: 8px 20px;
+    gap: 16px;
+    align-items: center;
+    font-size: 12px;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-primary);
+    flex-wrap: wrap;
+  }
+  .stats-bar.visible { display: flex; }
+  .stat-item { display: flex; align-items: center; gap: 4px; }
+  .stat-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+  }
+  .stats-bar .spacer { flex: 1; }
+  .export-btns { display: flex; gap: 6px; }
+  .export-btns .btn { font-size: 11px; padding: 4px 10px; }
+
+  /* Log Table */
+  .log-container {
+    flex: 1;
+    overflow: auto;
+    padding: 0;
+  }
+  .log-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .log-table thead {
+    position: sticky; top: 0; z-index: 10;
+    background: var(--bg-secondary);
+  }
+  .log-table th {
+    text-align: left;
+    padding: 8px 12px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+    font-family: 'Inter', sans-serif;
+  }
+  .log-table td {
+    padding: 4px 12px;
+    border-bottom: 1px solid rgba(48,54,61,0.4);
+    vertical-align: top;
+  }
+  .log-table tr { transition: background .15s; }
+  .log-table tbody tr:hover { background: var(--bg-hover); }
+
+  .col-line { color: var(--text-muted); width: 50px; text-align: right; }
+  .col-time { color: var(--text-secondary); white-space: nowrap; width: 200px; }
+  .col-module { white-space: nowrap; width: 200px; }
+  .col-module span {
+    background: var(--bg-tertiary);
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+  }
+  .col-level { width: 60px; white-space: nowrap; font-weight: 600; }
+  .col-msg { word-break: break-word; }
+
+  .level-INFO { color: var(--info); }
+  .level-WARN { color: var(--warn); }
+  .level-WARNING { color: var(--warn); }
+  .level-ERROR { color: var(--error); }
+  .level-FATAL { color: var(--fatal); }
+  .level-DEBUG { color: var(--debug); }
+
+  tr.row-INFO { background: var(--info-bg); }
+  tr.row-WARN, tr.row-WARNING { background: var(--warn-bg); }
+  tr.row-ERROR { background: var(--error-bg); }
+  tr.row-FATAL { background: var(--fatal-bg); }
+  tr.row-DEBUG { background: var(--debug-bg); }
+
+  .highlight {
+    background: rgba(210,153,34,0.35);
+    border-radius: 2px;
+    padding: 0 1px;
+  }
+
+  /* Empty state */
+  .empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    flex: 1;
+    color: var(--text-muted);
+    gap: 8px;
+    padding: 40px;
+  }
+  .empty-state .icon { font-size: 48px; opacity: 0.3; }
+  .empty-state p { font-size: 14px; }
+
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: var(--bg-primary); }
+  ::-webkit-scrollbar-thumb { background: var(--bg-hover); border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+  /* Animations */
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+  .fade-in { animation: fadeIn 0.3s ease; }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div class="header-icon">📋</div>
+  <div>
+    <h1>TurtleBot Log Parser</h1>
+  </div>
+  <span class="subtitle">ROS 2 Launch Log Analyzer</span>
+</div>
+
+<div class="app">
+  <!-- Upload Zone -->
+  <div class="upload-zone" id="uploadZone">
+    <input type="file" id="fileInput" webkitdirectory directory multiple>
+    <div id="uploadPrompt">
+      <div class="icon">📂</div>
+      <h3>Drop a log file here or click to upload</h3>
+      <p>Supports .log and .txt files from <code>system.launch.py</code></p>
+      <button class="paste-toggle" id="pasteToggle" onclick="event.stopPropagation(); togglePaste()">
+        ✏️ Or paste log text directly
+      </button><br>
+      <button class="paste-toggle" id="sshToggle" onclick="event.stopPropagation(); toggleSSH()">
+        🌐 Or fetch from Robot via SSH
+      </button>
+    </div>
+    <div id="uploadInfo" style="display:none">
+      <div class="upload-actions">
+        <span class="file-name" id="fileName"></span>
+        <button class="btn-clear" id="btnRefresh" onclick="event.stopPropagation(); reloadCurrentLog()" style="display: none; color: var(--accent); border-color: var(--accent);">♻️ Refresh</button>
+        <span class="line-count" id="lineCount"></span>
+        <button class="btn-clear" onclick="event.stopPropagation(); clearLog()">✕ Clear</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Paste Area -->
+  <div class="paste-area" id="pasteArea">
+    <textarea id="pasteInput" placeholder="Paste ROS 2 log output here..."></textarea>
+    <div class="paste-actions">
+      <button class="btn" onclick="togglePaste()">Cancel</button>
+      <button class="btn btn-primary" onclick="parsePasted()">Parse</button>
+    </div>
+  </div>
+
+  <!-- SSH Area -->
+  <div class="ssh-area" id="sshArea">
+    <div style="display: flex; gap: 8px; margin-bottom: 8px;">
+      <input type="text" id="sshUser" placeholder="User (e.g. ubuntu)" style="flex: 1;">
+      <input type="text" id="sshHost" placeholder="Host (e.g. 192.168.1.5)" style="flex: 2;">
+    </div>
+    <div style="display: flex; margin-bottom: 8px;">
+      <input type="text" id="sshPath" value="/home/ubuntu/EECE5554-FinalProject/full_system.log" style="width: 100%;">
+    </div>
+    <div class="paste-actions" style="display: flex; gap: 8px; justify-content: flex-end;">
+      <button class="btn" onclick="toggleSSH()">Cancel</button>
+      <button class="btn btn-primary" onclick="fetchSSH()" id="btnFetch">Fetch over SSH</button>
+    </div>
+  </div>
+
+  <!-- Filter Bar -->
+  <div class="filter-bar" id="filterBar">
+    <div class="filter-group">
+      <label>Module</label>
+      <select id="moduleFilter">
+        <option value="">All Modules</option>
+      </select>
+    </div>
+
+    <div class="filter-group">
+      <label>Level</label>
+      <div class="level-toggles" id="levelToggles">
+        <button class="level-btn active" data-level="DEBUG" onclick="toggleLevel(this)">DBG</button>
+        <button class="level-btn active" data-level="INFO" onclick="toggleLevel(this)">INF</button>
+        <button class="level-btn active" data-level="WARN" onclick="toggleLevel(this)">WRN</button>
+        <button class="level-btn active" data-level="ERROR" onclick="toggleLevel(this)">ERR</button>
+        <button class="level-btn active" data-level="FATAL" onclick="toggleLevel(this)">FTL</button>
+      </div>
+    </div>
+
+    <div class="filter-group">
+      <label>From</label>
+      <input type="datetime-local" id="timeFrom" step="1">
+    </div>
+    <div class="filter-group">
+      <label>To</label>
+      <input type="datetime-local" id="timeTo" step="1">
+    </div>
+
+    <div class="filter-group" style="flex:1; min-width:200px;">
+      <label>Search</label>
+      <input type="text" id="searchInput" placeholder="Filter by text...">
+    </div>
+
+    <button class="btn" id="sortBtn" onclick="toggleSort()" style="align-self:flex-end">Sort: Oldest First</button>
+    <button class="btn" onclick="resetFilters()" style="align-self:flex-end">Reset</button>
+  </div>
+
+  <!-- Stats Bar -->
+  <div class="stats-bar" id="statsBar">
+    <span class="stat-item"><strong id="statTotal">0</strong>&nbsp;total</span>
+    <span class="stat-item"><strong id="statFiltered">0</strong>&nbsp;shown</span>
+    <span class="stat-item"><span class="stat-dot" style="background:var(--info)"></span><span id="statInfo">0</span> INFO</span>
+    <span class="stat-item"><span class="stat-dot" style="background:var(--warn)"></span><span id="statWarn">0</span> WARN</span>
+    <span class="stat-item"><span class="stat-dot" style="background:var(--error)"></span><span id="statError">0</span> ERR</span>
+    <span class="spacer"></span>
+    <div class="export-btns">
+      <button class="btn" onclick="exportFiltered('log')">⬇ .log</button>
+      <button class="btn" onclick="exportFiltered('csv')">⬇ .csv</button>
+    </div>
+  </div>
+
+  <!-- Log Table -->
+  <div class="log-container" id="logContainer">
+    <div class="empty-state" id="emptyState">
+      <div class="icon">🤖</div>
+      <p>Load a log file to get started</p>
+    </div>
+    <table class="log-table" id="logTable" style="display:none">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Timestamp</th>
+          <th>Module</th>
+          <th>Level</th>
+          <th>Message</th>
+        </tr>
+      </thead>
+      <tbody id="logBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+// ── State ──────────────────────────────────────────────────────────────
+let allEntries = [];   // { line, timestamp, date, module, level, message }
+let filteredEntries = [];
+let sortAscending = true;
+let currentLogSource = null;
+
+document.addEventListener("DOMContentLoaded", () => {
+    document.getElementById('sshUser').value = localStorage.getItem('sshUser') || 'ubuntu';
+    document.getElementById('sshHost').value = localStorage.getItem('sshHost') || '10.245.151.147';
+    if(localStorage.getItem('sshPath')) document.getElementById('sshPath').value = localStorage.getItem('sshPath');
+});
+
+// ── Log Parsing ────────────────────────────────────────────────────────
+
+// Format 1: UNIX_TIMESTAMP [LEVEL] [source]: message
+// e.g.  1773530111.4298172 [INFO] [launch]: All log files can be found below ...
+const RE_LAUNCH = /^(\d{10}\.\d+)\s+\[(\w+)\]\s+\[([^\]]+)\]:\s*(.*)$/;
+
+// Format 2: [node-N] [LEVEL] [UNIX_TIMESTAMP] [ros_node]: message
+// e.g.  [mission_state_machine-25] [INFO] [1773854527.529369532] [mission_state_machine]: Undocking...
+const RE_NODE = /^\[([^\]]+)\]\s+\[(\w+)\]\s+\[(\d{10}\.\d+)\]\s+\[([^\]]+)\]:\s*(.*)$/;
+
+// Format 3: [LEVEL][TIMESTAMP][MODULE] message (with or without spaces/colon)
+// e.g.  [INFO][1773868536.898][docking_server] Destroying bond...
+const RE_COMPACT = /^\[(\w+)\]\s*\[(\d{10}(?:\.\d+)?)\]\s*\[([^\]]+)\]:?\s*(.*)$/;
+
+// Format 4: [LEVEL] [MODULE]: message (no timestamp — launch startup lines)
+// e.g.  [INFO] [launch]: All log files can be found below ...
+// e.g.  [INFO] [turtlebot4_node-1]: process started with pid [40437]
+const RE_NO_TS = /^\[(\w+)\]\s+\[([^\]]+)\]:\s*(.*)$/;
+
+function parseLogLine(raw, lineNum) {
+  let m;
+  // Try format 2 first (more specific)
+  m = raw.match(RE_NODE);
+  if (m) {
+    const ts = parseFloat(m[3]);
+    return {
+      line: lineNum,
+      timestamp: ts,
+      date: new Date(ts * 1000),
+      module: m[1],          // e.g. mission_state_machine-25
+      level: normalizeLevel(m[2]),
+      message: m[5],
+      raw,
+    };
+  }
+  // Try format 1
+  m = raw.match(RE_LAUNCH);
+  if (m) {
+    const ts = parseFloat(m[1]);
+    return {
+      line: lineNum,
+      timestamp: ts,
+      date: new Date(ts * 1000),
+      module: m[3],          // e.g. launch, launch.user, turtlebot4_node-1
+      level: normalizeLevel(m[2]),
+      message: m[4],
+      raw,
+    };
+  }
+  // Try format 3
+  m = raw.match(RE_COMPACT);
+  if (m) {
+    const ts = parseFloat(m[2]);
+    return {
+      line: lineNum,
+      timestamp: ts,
+      date: new Date(ts * 1000),
+      module: m[3],
+      level: normalizeLevel(m[1]),
+      message: m[4],
+      raw,
+    };
+  }
+  // Try format 4 (no timestamp — launch startup lines)
+  m = raw.match(RE_NO_TS);
+  if (m) {
+    return {
+      line: lineNum,
+      timestamp: null,
+      date: null,
+      module: m[2],
+      level: normalizeLevel(m[1]),
+      message: m[3],
+      raw,
+    };
+  }
+  return null;
+}
+
+function normalizeLevel(l) {
+  l = l.toUpperCase();
+  if (l === 'WARNING') return 'WARN';
+  return l;
+}
+
+function parseLogText(text, sourceName) {
+  const lines = text.split('\n');
+  allEntries = [];
+  let lineNum = 0;
+  for (const line of lines) {
+    lineNum++;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const entry = parseLogLine(trimmed, lineNum);
+    if (entry) {
+      allEntries.push(entry);
+    } else {
+      // Non-matching line — attach as continuation of previous entry
+      if (allEntries.length > 0) {
+        allEntries[allEntries.length - 1].message += '\n' + trimmed;
+        allEntries[allEntries.length - 1].raw += '\n' + line;
+      }
+    }
+  }
+
+  // Populate UI
+  populateModuleFilter();
+  setTimestampBounds();
+  applyFilters();
+
+  // Show UI
+  document.getElementById('filterBar').classList.add('visible');
+  document.getElementById('statsBar').classList.add('visible');
+  document.getElementById('logTable').style.display = '';
+  document.getElementById('emptyState').style.display = 'none';
+
+  // Update upload zone
+  document.getElementById('uploadPrompt').style.display = 'none';
+  document.getElementById('uploadInfo').style.display = '';
+  document.getElementById('fileName').textContent = sourceName;
+  document.getElementById('lineCount').textContent = allEntries.length + ' entries';
+  document.getElementById('uploadZone').classList.add('has-file');
+  
+  if (currentLogSource && (currentLogSource.type === 'ssh' || currentLogSource.type === 'local')) {
+      document.getElementById('btnRefresh').style.display = '';
+  } else {
+      document.getElementById('btnRefresh').style.display = 'none';
+  }
+}
+
+// ── Filters ────────────────────────────────────────────────────────────
+
+function populateModuleFilter() {
+  const sel = document.getElementById('moduleFilter');
+  const modules = [...new Set(allEntries.map(e => e.module))].sort();
+  sel.innerHTML = '<option value="">All Modules (' + modules.length + ')</option>';
+  for (const m of modules) {
+    const count = allEntries.filter(e => e.module === m).length;
+    const opt = document.createElement('option');
+    opt.value = m;
+    opt.textContent = m + ' (' + count + ')';
+    sel.appendChild(opt);
+  }
+}
+
+function setTimestampBounds() {
+  const dated = allEntries.filter(e => e.date);
+  if (dated.length === 0) return;
+  const timestamps = dated.map(e => e.timestamp);
+  const minTs = Math.min(...timestamps);
+  const maxTs = Math.max(...timestamps);
+  document.getElementById('timeFrom').value = toLocalISO(new Date(minTs * 1000));
+  document.getElementById('timeTo').value = toLocalISO(new Date(maxTs * 1000));
+}
+
+function toLocalISO(d) {
+  const pad = (n, z = 2) => String(n).padStart(z, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+    'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+}
+
+function getActiveLevel() {
+  const btns = document.querySelectorAll('.level-btn.active');
+  return new Set([...btns].map(b => b.dataset.level));
+}
+
+function applyFilters() {
+  const moduleVal = document.getElementById('moduleFilter').value;
+  const activeLevels = getActiveLevel();
+  const searchVal = document.getElementById('searchInput').value.toLowerCase();
+  const fromVal = document.getElementById('timeFrom').value;
+  const toVal = document.getElementById('timeTo').value;
+
+  const fromDate = fromVal ? new Date(fromVal) : null;
+  const toDate = toVal ? new Date(toVal) : null;
+
+  filteredEntries = allEntries.filter(e => {
+    if (moduleVal && e.module !== moduleVal) return false;
+    if (!activeLevels.has(e.level) && !activeLevels.has('WARN' === e.level ? 'WARN' : e.level)) return false;
+    if (e.date && fromDate && e.date < fromDate) return false;
+    if (e.date && toDate && e.date > toDate) return false;
+    if (searchVal && !e.message.toLowerCase().includes(searchVal) && !e.module.toLowerCase().includes(searchVal)) return false;
+    return true;
+  });
+
+  filteredEntries.sort((a, b) => {
+    const aTs = a.timestamp ?? -Infinity;
+    const bTs = b.timestamp ?? -Infinity;
+    if (sortAscending) {
+      return aTs - bTs || a.line - b.line;
+    } else {
+      return bTs - aTs || b.line - a.line;
+    }
+  });
+
+  renderTable(searchVal);
+  updateStats();
+}
+
+function updateStats() {
+  document.getElementById('statTotal').textContent = allEntries.length;
+  document.getElementById('statFiltered').textContent = filteredEntries.length;
+  document.getElementById('statInfo').textContent = filteredEntries.filter(e => e.level === 'INFO').length;
+  document.getElementById('statWarn').textContent = filteredEntries.filter(e => e.level === 'WARN').length;
+  document.getElementById('statError').textContent = filteredEntries.filter(e => e.level === 'ERROR' || e.level === 'FATAL').length;
+}
+
+// ── Rendering ──────────────────────────────────────────────────────────
+
+function renderTable(searchTerm) {
+  const tbody = document.getElementById('logBody');
+  // For performance with large logs, use document fragment
+  const frag = document.createDocumentFragment();
+
+  for (const e of filteredEntries) {
+    const tr = document.createElement('tr');
+    tr.className = 'row-' + e.level;
+
+    const tdLine = document.createElement('td');
+    tdLine.className = 'col-line';
+    tdLine.textContent = e.line;
+
+    const tdTime = document.createElement('td');
+    tdTime.className = 'col-time';
+    tdTime.textContent = formatTime(e.date);
+
+    const tdMod = document.createElement('td');
+    tdMod.className = 'col-module';
+    const modSpan = document.createElement('span');
+    modSpan.textContent = e.module;
+    tdMod.appendChild(modSpan);
+
+    const tdLevel = document.createElement('td');
+    tdLevel.className = 'col-level level-' + e.level;
+    tdLevel.textContent = e.level;
+
+    const tdMsg = document.createElement('td');
+    tdMsg.className = 'col-msg';
+    if (searchTerm) {
+      tdMsg.innerHTML = highlightText(escapeHtml(e.message), searchTerm);
+    } else {
+      tdMsg.textContent = e.message;
+    }
+
+    tr.append(tdLine, tdTime, tdMod, tdLevel, tdMsg);
+    frag.appendChild(tr);
+  }
+
+  tbody.innerHTML = '';
+  tbody.appendChild(frag);
+}
+
+function formatTime(d) {
+  if (!d) return '—';
+  const pad = (n, z = 2) => String(n).padStart(z, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' +
+    pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + '.' +
+    String(d.getMilliseconds()).padStart(3, '0');
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function highlightText(html, term) {
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp('(' + escaped + ')', 'gi');
+  return html.replace(re, '<span class="highlight">$1</span>');
+}
+
+// ── Event Handlers ─────────────────────────────────────────────────────
+
+function toggleLevel(btn) {
+  btn.classList.toggle('active');
+  applyFilters();
+}
+
+function toggleSort() {
+  sortAscending = !sortAscending;
+  document.getElementById('sortBtn').textContent = 'Sort: ' + (sortAscending ? 'Oldest First' : 'Newest First');
+  applyFilters();
+}
+
+function togglePaste() {
+  document.getElementById('pasteArea').classList.toggle('visible');
+  document.getElementById('sshArea').classList.remove('visible');
+}
+
+function toggleSSH() {
+  document.getElementById('sshArea').classList.toggle('visible');
+  document.getElementById('pasteArea').classList.remove('visible');
+}
+
+async function fetchSSH(isRefresh = false) {
+  const user = document.getElementById('sshUser').value.trim();
+  const host = document.getElementById('sshHost').value.trim();
+  const path = document.getElementById('sshPath').value.trim();
+  
+  if (!host || !path) {
+      alert("Host and Path are required");
+      return;
+  }
+  
+  localStorage.setItem('sshUser', user);
+  localStorage.setItem('sshHost', host);
+  localStorage.setItem('sshPath', path);
+  currentLogSource = { type: 'ssh', user, host, path };
+  
+  const btn = document.getElementById(isRefresh ? 'btnRefresh' : 'btnFetch');
+  const oldText = btn.textContent;
+  btn.textContent = isRefresh ? '♻️...' : 'Fetching...';
+  btn.disabled = true;
+  
+  try {
+      const url = `/api/fetch_ssh?host=${encodeURIComponent(host)}&user=${encodeURIComponent(user)}&path=${encodeURIComponent(path)}`;
+      const res = await fetch(url);
+      const text = await res.text();
+      
+      if (!res.ok) {
+          alert("Error fetching log:\n\n" + text);
+      } else {
+          document.getElementById('sshArea').classList.remove('visible');
+          parseLogText(text, `${user ? user+'@' : ''}${host}:${path}`);
+      }
+  } catch (e) {
+      alert("Failed to reach local python server. Please run 'python3 log_server.py'");
+  } finally {
+      btn.textContent = oldText;
+      btn.disabled = false;
+  }
+}
+
+function reloadCurrentLog() {
+    if (!currentLogSource) return;
+    if (currentLogSource.type === 'ssh') {
+        document.getElementById('sshUser').value = currentLogSource.user;
+        document.getElementById('sshHost').value = currentLogSource.host;
+        document.getElementById('sshPath').value = currentLogSource.path;
+        fetchSSH(true);
+    } else if (currentLogSource.type === 'local') {
+        const btn = document.getElementById('btnRefresh');
+        btn.textContent = '♻️...';
+        btn.disabled = true;
+        
+        processFiles(currentLogSource.files).then(() => {
+            btn.textContent = '♻️ Refresh';
+            btn.disabled = false;
+        }).catch(e => {
+            alert("Could not re-read local files. Please re-upload them.");
+            btn.textContent = '♻️ Refresh';
+            btn.disabled = false;
+        });
+    }
+}
+
+function parsePasted() {
+  const text = document.getElementById('pasteInput').value;
+  if (!text.trim()) return;
+  document.getElementById('pasteArea').classList.remove('visible');
+  currentLogSource = { type: 'paste' };
+  parseLogText(text, 'pasted-log');
+}
+
+function clearLog() {
+  allEntries = [];
+  filteredEntries = [];
+  document.getElementById('logBody').innerHTML = '';
+  document.getElementById('logTable').style.display = 'none';
+  document.getElementById('emptyState').style.display = '';
+  document.getElementById('filterBar').classList.remove('visible');
+  document.getElementById('statsBar').classList.remove('visible');
+  document.getElementById('sshArea').classList.remove('visible');
+  document.getElementById('uploadPrompt').style.display = '';
+  document.getElementById('uploadInfo').style.display = 'none';
+  document.getElementById('uploadZone').classList.remove('has-file');
+  document.getElementById('fileInput').value = '';
+  document.getElementById('moduleFilter').innerHTML = '<option value="">All Modules</option>';
+  currentLogSource = null;
+}
+
+function resetFilters() {
+  document.getElementById('moduleFilter').value = '';
+  document.getElementById('searchInput').value = '';
+  document.querySelectorAll('.level-btn').forEach(b => b.classList.add('active'));
+  sortAscending = true;
+  document.getElementById('sortBtn').textContent = 'Sort: Oldest First';
+  setTimestampBounds();
+  applyFilters();
+}
+
+// ── File Handling ──────────────────────────────────────────────────────
+
+async function processFiles(files) {
+  if (!files || files.length === 0) return;
+  
+  let combinedText = '';
+  let combinedName = files.length === 1 ? files[0].name : `${files.length} files`;
+  
+  let fileArray = Array.from(files).sort((a,b) => a.name.localeCompare(b.name));
+  for (let file of fileArray) {
+      if (file.name.includes('.')) {
+          combinedText += await file.text() + '\n';
+      }
+  }
+  parseLogText(combinedText, combinedName);
+}
+
+document.getElementById('fileInput').addEventListener('change', e => {
+  const files = e.target.files;
+  if (!files || files.length === 0) return;
+  currentLogSource = { type: 'local', files: Array.from(files) };
+  processFiles(files);
+});
+
+const zone = document.getElementById('uploadZone');
+zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('drag-over'); });
+zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
+zone.addEventListener('drop', e => {
+  e.preventDefault();
+  zone.classList.remove('drag-over');
+  
+  // HTML5 drop directory support requires traversing items, but for simple file arrays:
+  // (Modern browsers will flatten directory drops if webkitdirectory isn't on the handler, 
+  // but getting files directly works for multi-selects).
+  let files = [];
+  if (e.dataTransfer.items) {
+      for (let i = 0; i < e.dataTransfer.items.length; i++) {
+          if (e.dataTransfer.items[i].kind === 'file') {
+              files.push(e.dataTransfer.items[i].getAsFile());
+          }
+      }
+  } else {
+      files = Array.from(e.dataTransfer.files);
+  }
+  
+  if (files.length === 0) return;
+  currentLogSource = { type: 'local', files: files };
+  processFiles(files);
+});
+
+// Live filtering
+document.getElementById('moduleFilter').addEventListener('change', applyFilters);
+document.getElementById('searchInput').addEventListener('input', applyFilters);
+document.getElementById('timeFrom').addEventListener('change', applyFilters);
+document.getElementById('timeTo').addEventListener('change', applyFilters);
+
+// ── Export ──────────────────────────────────────────────────────────────
+
+function exportFiltered(fmt) {
+  let content, mime, ext;
+  if (fmt === 'csv') {
+    const header = 'Line,Timestamp,Module,Level,Message\n';
+    const rows = filteredEntries.map(e =>
+      [e.line, formatTime(e.date), e.module, e.level, '"' + e.message.replace(/"/g, '""') + '"'].join(',')
+    ).join('\n');
+    content = header + rows;
+    mime = 'text/csv';
+    ext = '.csv';
+  } else {
+    content = filteredEntries.map(e => e.raw).join('\n');
+    mime = 'text/plain';
+    ext = '.log';
+  }
+  const blob = new Blob([content], { type: mime });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'filtered_log' + ext;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+</script>
+
+</body>
+</html>
