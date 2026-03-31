@@ -20,6 +20,7 @@ setup(
         'console_scripts': [
             'point_to_point = arm_planner.point_to_point:main',
             'pick_and_place = arm_planner.pick_and_place:main',
+            'pregrep_place = arm_planner.pregrep_place:main',
             'moveit_pick_and_place = arm_planner.moveit_pick_and_place:main',
             'sdk_trajectory_controller = arm_planner.sdk_trajectory_controller:main',
         ],

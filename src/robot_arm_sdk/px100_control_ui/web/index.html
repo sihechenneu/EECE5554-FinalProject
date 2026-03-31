@@ -371,6 +371,7 @@
         <button type="button" data-preset="home">Home</button>
         <button type="button" data-preset="ready">Ready</button>
         <button type="button" id="preGrepBtn" title="Move to Pre-Grep (shoulder -> elbow -> wrist_angle)">Pre-Grep</button>
+        <button type="button" id="placeBtn" class="primary" title="Run place sequence: Lift → Rotate → Place → Release → Home">Place</button>
       </div>
     </div>
   </div>
@@ -398,7 +399,11 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cmd_type: cmdType || 'single', name: name || 'gripper', enable: enable !== false, smart_reboot: smartReboot !== false })
-      }).then(r => r.ok ? r.json() : Promise.reject(r))
+      }).then(r => r.ok ? r.json() : Promise.reject(r)),
+      launchPlace: () => fetch('/api/launch_place', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      }).then(r => r.ok ? r.json() : r.json().then(d => Promise.reject(d.error || 'Launch failed')))
     };
 
     let robotInfo = null;
@@ -676,6 +681,15 @@
 
     document.getElementById('preGrepBtn').addEventListener('click', () => {
       applyPreGrepPose().catch(err => showError(String(err || 'Pre-Grep failed')));
+    });
+
+    document.getElementById('placeBtn').addEventListener('click', () => {
+      const btn = document.getElementById('placeBtn');
+      btn.disabled = true;
+      btn.textContent = 'Running…';
+      API.launchPlace()
+        .then(() => { showError(''); btn.textContent = 'Place (launched)'; setTimeout(() => { btn.textContent = 'Place'; btn.disabled = false; }, 15000); })
+        .catch(err => { showError(String(err)); btn.textContent = 'Place'; btn.disabled = false; });
     });
 
     (async function init() {
