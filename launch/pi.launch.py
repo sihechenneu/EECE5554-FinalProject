@@ -70,6 +70,7 @@ def generate_launch_description():
     pkg_tb4_diagnostics = get_package_share_directory('turtlebot4_diagnostics')
     pkg_oakd_bringup = get_package_share_directory('oakd_bringup')
     pkg_ground_projection = get_package_share_directory('ground_projection')
+    pkg_xsarm_control = get_package_share_directory('interbotix_xsarm_control')
 
     _this_dir = os.path.dirname(os.path.realpath(__file__))
     _cfg = os.path.join(_this_dir, '..', 'config')
@@ -167,6 +168,19 @@ def generate_launch_description():
         remappings=[('/tf', 'tf'), ('/tf_static', 'tf_static')],
     )
 
+    # ── PincherX 100 arm driver ────────────────────────────────────────
+    arm_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            PathJoinSubstitution([pkg_xsarm_control, 'launch', 'xsarm_control.launch.py'])
+        ),
+        launch_arguments=[
+            ('robot_model', 'px100'),
+            ('use_rviz', 'false'),
+            ('use_world_frame', 'false'),
+            ('robot_port', '/dev/ttyDXL'),
+        ],
+    )
+
     tb4_actions = [
         PushRosNamespace(namespace),
         robot_launch,
@@ -211,7 +225,10 @@ def generate_launch_description():
                 PathJoinSubstitution([pkg_ground_projection, 'launch', 'ground_projection.launch.py'])
             ),
         ),
+        LogInfo(msg='[pi] Starting PincherX 100 arm driver...'),
+        arm_launch,
     ]
+
 
     # ── Assemble ──────────────────────────────────────────────────────────
     ld = LaunchDescription()

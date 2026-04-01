@@ -176,7 +176,9 @@ def generate_launch_description():
             package='core',
             executable='px100_arm_controller',
             name='px100_arm_controller',
+            namespace='px100',
             output='screen',
+            remappings=[('pickup_trash', '/pickup_trash')],
         ),
         TimerAction(
             period=15.0,
