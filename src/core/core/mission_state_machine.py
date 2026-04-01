@@ -15,6 +15,7 @@ from vision_msgs.msg import Detection3DArray
 from geometry_msgs.msg import PoseStamped, Point, PointStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
 from nav2_msgs.action import NavigateToPose, Spin
+from nav2_msgs.msg import SpeedLimit
 from irobot_create_msgs.action import Dock, Undock
 from irobot_create_msgs.msg import DockStatus
 from core_interfaces.action import PickUp
@@ -72,6 +73,12 @@ class MissionStateMachine(Node):
         self.declare_parameter('low_battery_threshold', 0.15)
         self.declare_parameter('recharge_threshold', 0.90)
         self.declare_parameter('approach_distance', 0.3) # 30cm away from target
+        self.declare_parameter('approach_slow_distance', 0.5)  # slow down within 50cm
+        self.declare_parameter('approach_slow_speed', 0.10)    # 10 cm/s when close
+        # Pickup zone: bbox center must be in this region of the NN input
+        # frame (320x320) to trigger pickup.  Lower-right = arm's reach zone.
+        self.declare_parameter('pickup_bbox_x_min', 200.0)  # right side of 320-wide frame
+        self.declare_parameter('pickup_bbox_y_min', 200.0)  # lower part of 320-tall frame
         
         # Filter
         self.filter = DetectionFilter(time_window=2.0, required_hits=8, max_variance=0.05)
@@ -91,6 +98,7 @@ class MissionStateMachine(Node):
         
         # Publishers
         self.explore_pub = self.create_publisher(Bool, '/explore/resume', 1)
+        self.speed_limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 1)
         
         # Action Clients
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=self.cb_group)
@@ -109,6 +117,7 @@ class MissionStateMachine(Node):
         self.low_battery_triggered = False
         self._detection_count = 0    # total detections received (any state)
         self._explore_tick = 0       # ticks in EXPLORE state for heartbeat
+        self._nav_goal_handle = None # active nav goal (for cancellation)
         
         self.map_data = None
         self.last_pose = None
@@ -151,6 +160,28 @@ class MissionStateMachine(Node):
             self.get_logger().debug(
                 f'Received {n} detection(s) (total: {self._detection_count})'
             )
+
+        # During APPROACH: check if any detection bbox has reached the
+        # pickup zone (lower-right of frame = arm's reach).  If so,
+        # cancel the nav goal and transition to PICK_UP immediately.
+        if self.state == MainState.APPROACH:
+            x_min = self.get_parameter('pickup_bbox_x_min').value
+            y_min = self.get_parameter('pickup_bbox_y_min').value
+            for det in msg.detections:
+                if not det.results or det.results[0].hypothesis.score < 0.5:
+                    continue
+                cx = det.bbox.center.position.x
+                cy = det.bbox.center.position.y
+                if cx >= x_min and cy >= y_min:
+                    self.get_logger().info(
+                        f'Object in pickup zone (bbox center=({cx:.0f},{cy:.0f}), '
+                        f'threshold=({x_min:.0f},{y_min:.0f})) — cancelling nav, starting PICK_UP'
+                    )
+                    if self._nav_goal_handle is not None:
+                        self._nav_goal_handle.cancel_goal_async()
+                        self._nav_goal_handle = None
+                    self.transition_to(MainState.PICK_UP)
+                    return
 
         if self.state not in (MainState.EXPLORE, MainState.PATROL):
             return
@@ -225,9 +256,17 @@ class MissionStateMachine(Node):
             
     def transition_to(self, new_state):
         self.get_logger().info(f"Transitioning: {self.state.name} -> {new_state.name}")
+
+        # Clear speed limit when leaving APPROACH
+        if self.state == MainState.APPROACH and new_state != MainState.APPROACH:
+            limit = SpeedLimit()
+            limit.speed_limit = 0.0  # 0 = no limit
+            limit.percentage = True
+            self.speed_limit_pub.publish(limit)
+
         self.state = new_state
         self.action_in_progress = False
-        
+
         if new_state not in (MainState.EXPLORE, MainState.UNDOCK, MainState.CHARGING):
             # Tell m-explore to pause permanently
             msg = Bool()
@@ -328,6 +367,26 @@ class MissionStateMachine(Node):
                 self._send_nav_goal(goal_msg, MainState.PATROL, MainState.PATROL)
                 
         elif self.state == MainState.APPROACH:
+            # Publish speed limit based on distance to target
+            if self.target_position is not None:
+                try:
+                    tf = self.tf_buffer.lookup_transform(
+                        'map', 'base_link', rclpy.time.Time(), Duration(seconds=0.5)
+                    )
+                    rx = tf.transform.translation.x
+                    ry = tf.transform.translation.y
+                    dist_to_target = math.hypot(
+                        float(self.target_position[0]) - rx,
+                        float(self.target_position[1]) - ry)
+                    slow_dist = self.get_parameter('approach_slow_distance').value
+                    if dist_to_target < slow_dist:
+                        limit = SpeedLimit()
+                        limit.speed_limit = self.get_parameter('approach_slow_speed').value
+                        limit.percentage = False
+                        self.speed_limit_pub.publish(limit)
+                except Exception:
+                    pass
+
             if time.time() < self._nav_reject_backoff_until:
                 return
             if not self.action_in_progress and self.target_position is not None:
@@ -508,6 +567,7 @@ class MissionStateMachine(Node):
             self.action_in_progress = False
             return
 
+        self._nav_goal_handle = goal_handle
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(
             lambda future_obj: self._nav_goal_result_callback(future_obj, next_state_on_success, next_state_on_fail)
@@ -515,13 +575,17 @@ class MissionStateMachine(Node):
         
     def _nav_goal_result_callback(self, future, next_state_on_success, next_state_on_fail):
         from action_msgs.msg import GoalStatus
+        self._nav_goal_handle = None
         status = future.result().status
         if status == GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().info(f'Nav goal succeeded. Transitioning to {next_state_on_success.name}')
             self.transition_to(next_state_on_success)
+        elif status == GoalStatus.STATUS_CANCELED:
+            # Intentional cancellation (e.g. pickup zone reached) —
+            # don't transition; the canceller already set the next state.
+            self.get_logger().info('Nav goal canceled (intentional).')
         else:
             status_name = {
-                GoalStatus.STATUS_CANCELED: 'CANCELED',
                 GoalStatus.STATUS_ABORTED: 'ABORTED',
             }.get(status, f'UNKNOWN({status})')
             self.get_logger().warn(f'Nav goal {status_name}. Transitioning to {next_state_on_fail.name}')
