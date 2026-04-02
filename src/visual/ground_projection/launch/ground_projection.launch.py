@@ -24,6 +24,9 @@ def generate_launch_description():
                 'crop_right_ratio': 0.33,
                 'detection_topic': '/oakd/nn/spatial_detections',
                 'detection_mask_padding': 15,
+                'ground_margin': 0.03,
+                'min_cluster_bins': 5,
+                'persistent_min_cluster_bins': 15,
             }]
         )
     ])

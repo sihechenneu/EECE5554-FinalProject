@@ -29,6 +29,16 @@ class DepthToScanNode(Node):
         # Padding (pixels) added around each YOLO bbox to account for
         # bbox inaccuracy and ensure the full object is masked.
         self.declare_parameter('detection_mask_padding', 15)
+        # Height margin above the estimated ground plane for obstacle detection.
+        # Points with z_b > ground_z + ground_margin are considered obstacles.
+        self.declare_parameter('ground_margin', 0.03)
+        # Cluster filtering: consecutive scan bins are grouped into clusters.
+        # Only clusters with >= min_cluster_bins adjacent bins are kept.
+        # Small scattered clusters (ground noise) are rejected.
+        # Large clusters (glass wall frames) are additionally published
+        # on the persistent topic for the global costmap.
+        self.declare_parameter('min_cluster_bins', 5)
+        self.declare_parameter('persistent_min_cluster_bins', 10)
 
         # 1 degree increments (360 bins)
         self.angle_increment = math.radians(1.0)
@@ -69,6 +79,11 @@ class DepthToScanNode(Node):
         self.pub_scan = self.create_publisher(
             LaserScan,
             self.get_parameter('scan_topic').get_parameter_value().string_value,
+            10)
+
+        self.pub_persistent = self.create_publisher(
+            LaserScan,
+            self.get_parameter('scan_topic').get_parameter_value().string_value + '/persistent',
             10)
 
         self.get_logger().info('DepthToScanNode initialized')
@@ -251,9 +266,14 @@ class DepthToScanNode(Node):
         valid = (depth_masked > 0.0) & (depth_masked <= (range_max + 0.5))
         depth = depth_masked[valid]
 
-        # ── Height filter using pre-computed ray_z ───────────────────────
+        # ── Height filter with dynamic ground plane estimation ────────
         z_b = depth * self._ray_z[valid] + self._t[2]
-        height_ok = (z_b >= min_height) & (z_b <= max_height)
+        # The ground plane's z_b should be near 0 but drifts with
+        # calibration error.  Use the median as a robust estimator.
+        ground_z = float(np.median(z_b))
+        ground_margin = self.get_parameter('ground_margin').get_parameter_value().double_value
+        adaptive_min = max(min_height, ground_z + ground_margin)
+        height_ok = (z_b >= adaptive_min) & (z_b <= max_height)
         depth_h = depth[height_ok]
 
         if len(depth_h) == 0:
@@ -266,9 +286,11 @@ class DepthToScanNode(Node):
         y_b = depth_h * self._ray_y[valid_idx] + self._t[1]
         ranges = np.sqrt(x_b * x_b + y_b * y_b)
 
+        z_b_filtered = z_b[height_ok]  # z_b for height-filtered points
         range_ok = (ranges >= range_min) & (ranges <= range_max)
         ranges = ranges[range_ok]
         bins = self._bin_lut[valid_idx[range_ok]]
+        z_b_final = z_b_filtered[range_ok]  # z_b for final points
 
         if len(ranges) == 0:
             self._publish_empty_scan(msg, range_min, range_max)
@@ -279,24 +301,83 @@ class DepthToScanNode(Node):
         bin_mins = np.full(self.num_bins, float('inf'), dtype=np.float32)
         np.minimum.at(bin_mins, bins, ranges)
 
-        final_ranges = np.where(
-            bin_counts >= min_points_req, bin_mins, float('inf')
-        )
+        candidate = np.where(bin_counts >= min_points_req, bin_mins, float('inf'))
 
-        # ── Publish ──────────────────────────────────────────────────────
+        # Per-bin average height (for cluster logging)
+        bin_z_sum = np.zeros(self.num_bins, dtype=np.float32)
+        np.add.at(bin_z_sum, bins, z_b_final)
+        bin_z_avg = np.where(bin_counts > 0, bin_z_sum / bin_counts, 0.0)
+
+        # ── Cluster filtering ────────────────────────────────────────────
+        min_cluster = self.get_parameter('min_cluster_bins').get_parameter_value().integer_value
+        persistent_min = self.get_parameter('persistent_min_cluster_bins').get_parameter_value().integer_value
+
+        has_point = np.isfinite(candidate)
+        final_ranges = np.full(self.num_bins, float('inf'), dtype=np.float32)
+        persistent_ranges = np.full(self.num_bins, float('inf'), dtype=np.float32)
+
+        # Find runs of consecutive bins with valid ranges
+        i = 0
+        while i < self.num_bins:
+            if not has_point[i]:
+                i += 1
+                continue
+            j = i
+            while j < self.num_bins and has_point[j]:
+                j += 1
+            cluster_size = j - i
+            cluster_points = int(bin_counts[i:j].sum())
+            cluster_avg_z = float(np.mean(bin_z_avg[i:j]))
+            cluster_avg_range = float(np.mean(candidate[i:j][np.isfinite(candidate[i:j])]))
+
+            if cluster_size >= persistent_min:
+                label = 'PERSISTENT'
+                final_ranges[i:j] = candidate[i:j]
+                persistent_ranges[i:j] = candidate[i:j]
+            elif cluster_size >= min_cluster:
+                label = 'local'
+                final_ranges[i:j] = candidate[i:j]
+            else:
+                label = 'NOISE'
+
+            self.get_logger().debug(
+                f'  cluster [{label}] bins={cluster_size} points={cluster_points} '
+                f'avg_height={cluster_avg_z:.3f}m avg_range={cluster_avg_range:.2f}m '
+                f'angle=[{i-180}°..{j-180}°]')
+            i = j
+
+        # ── Publish local scan ───────────────────────────────────────────
+        now = self.get_clock().now().to_msg()
+        base_frame = self.get_parameter('base_frame').get_parameter_value().string_value
+        scan_time = self.get_parameter('scan_time').get_parameter_value().double_value
+
         scan = LaserScan()
-        scan.header.stamp = self.get_clock().now().to_msg()
-        scan.header.frame_id = self.get_parameter('base_frame').get_parameter_value().string_value
+        scan.header.stamp = now
+        scan.header.frame_id = base_frame
         scan.angle_min = -math.pi
         scan.angle_max = math.pi - self.angle_increment
         scan.angle_increment = self.angle_increment
         scan.time_increment = 0.0
-        scan.scan_time = self.get_parameter('scan_time').get_parameter_value().double_value
+        scan.scan_time = scan_time
         scan.range_min = range_min
         scan.range_max = range_max
         scan.ranges = final_ranges.tolist()
-
         self.pub_scan.publish(scan)
+
+        # ── Publish persistent scan (large clusters only → global costmap)
+        if np.any(np.isfinite(persistent_ranges)):
+            pscan = LaserScan()
+            pscan.header.stamp = now
+            pscan.header.frame_id = base_frame
+            pscan.angle_min = -math.pi
+            pscan.angle_max = math.pi - self.angle_increment
+            pscan.angle_increment = self.angle_increment
+            pscan.time_increment = 0.0
+            pscan.scan_time = scan_time
+            pscan.range_min = range_min
+            pscan.range_max = range_max
+            pscan.ranges = persistent_ranges.tolist()
+            self.pub_persistent.publish(pscan)
 
     def _publish_empty_scan(self, msg, range_min, range_max):
         scan = LaserScan()
