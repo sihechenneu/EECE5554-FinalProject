@@ -183,8 +183,10 @@ def main():
                     cells.append(np.zeros((cell_size, cell_size, 3), dtype=np.uint8))
                     continue
                 bgr_orig, _ = latest[topic]
-                bgr = bgr_orig.copy()
-                
+                # Add bottom margin so bbox annotations are never clipped
+                bgr = cv2.copyMakeBorder(bgr_orig.copy(), 0, 30, 0, 0,
+                                         cv2.BORDER_CONSTANT, value=(0, 0, 0))
+
                 # Draw YOLO bounding boxes on the original resolution before resize
                 if yolo_topic and latest_yolo is not None:
                     if hasattr(latest_yolo, 'yolov8_inference'):
@@ -229,16 +231,18 @@ def main():
                                 y2 = (y2 / nn_scale) * h_img
                             
                             x1, y1, x2, y2 = map(int, [x1, y1, x2, y2])
+                            bcx_nn = int(det.bbox.center.position.x)
+                            bcy_nn = int(det.bbox.center.position.y)
 
                             cv2.rectangle(bgr, (x1, y1), (x2, y2), (0, 255, 255), 2)
-                            
+
                             if len(det.results) > 0 and hasattr(det.results[0], 'pose'):
                                 pos = det.results[0].pose.pose.position
-                                
+
                                 # Attempt to parse debug info from depth_anything_v2 script
                                 parts = class_id.split('|')
                                 display_name = parts[0]
-                                
+
                                 if abs(pos.z) > 0.001:
                                     dist_str = f"{display_name} [{pos.z:.2f}m]"
                                     cv2.putText(bgr, dist_str, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
@@ -255,6 +259,10 @@ def main():
                                     cv2.putText(bgr, display_name, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                             else:
                                 cv2.putText(bgr, class_id, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+                            # Show NN-space pixel coordinates (for tuning pickup_bbox thresholds)
+                            cv2.putText(bgr, f"nn:({bcx_nn},{bcy_nn})", (x1, y2 + 10), cv2.FONT_HERSHEY_PLAIN, 0.8, (0, 255, 255), 1)
+                            cv2.putText(bgr, f"px:({x1},{y1})-({x2},{y2})", (x1, y2 + 22), cv2.FONT_HERSHEY_PLAIN, 0.8, (0, 255, 255), 1)
                         
                 h, w = bgr.shape[:2]
                 if max(h, w) > cell_size:
