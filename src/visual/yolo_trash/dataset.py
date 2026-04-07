@@ -3,7 +3,7 @@ from pathlib import Path
 from tqdm import tqdm
 
 _WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
-DATASET_ROOT = _WORKSPACE_ROOT / "datasets" / "taco_yolo"
+DATASET_ROOT = _WORKSPACE_ROOT / "data" / "taco_7supercategories"
 TACO_REPO    = _WORKSPACE_ROOT / "TACO"
 VAL_RATIO    = 0.1
 SEED         = 42
@@ -13,7 +13,6 @@ SUPERCATEGORY_TO_CLASS = {
     # "Carton": "Carton", "Cup": "Cup", "Lid": "Lid",
     # "Cigarette": "Cigarette", "Paper": "Paper", "Straw": "Straw",
     "Bottle": "Bottle", 
-    "Carton": "Bottle",
     "Can": "Can", 
     "Cup": "Cup", 
     "Lid": "Lid",

@@ -2,57 +2,60 @@
 
 YOLO-based trash detection for images, video, and ROS 2. The package builds as **`trash_detection_2d`**.
 
-**Workspace (ROS 2 Jazzy):** Build from the workspace root (e.g. `EECE5554-FinalProject`). Use **`--merge-install`** so `trash_detection_2d` and `yolov8_msgs` share one prefix and `ros2 run` finds the package. Then source the top-level install in every terminal where you run ROS commands:
+## Fine-tuning with real-world data
+
+Collect rosbag → extract & compare detections → annotate → retrain → export to VPU.
 
 ```bash
-cd /path/to/EECE5554-FinalProject   # workspace root
-# If you already have an install/ from a previous non-merge build, remove it first:
-#   rm -rf install build
-colcon build --packages-select yolov8_msgs trash_detection_2d --merge-install
-source install/setup.bash
+# 1. Extract detections from a rosbag (no ROS 2 needed, pure-Python mcap)
+python scripts/eval_bag_detections.py \
+  --bag data/0404/20260404_classroom \
+  --weights yolo_trash/best.pt --conf 0.20 \
+  --output-dir data/0404/eval_output
+
+# 2. Annotate (T=true positive, F=false positive, P=pass, D=per-detection mode, B=back, Q=quit)
+python scripts/annotate_detections.py --eval-dir data/0404/eval_output
+
+# 3. Build hard-negative dataset from annotations
+python scripts/build_hard_negatives.py \
+  --csv data/0404/eval_output/detections.csv \
+  --raw-dir data/0404/eval_output/raw \
+  --output-dir data/lab_hard_negatives
+
+# 4. Train — merges hard negatives into TACO automatically
+python train.py --extra-data data/lab_hard_negatives --epochs 60
+
+# 5. Export to ONNX
+python export_onnx.py --input runs/detect/taco_yolov8/weights/best.pt --simplify
+
+# 6. Convert ONNX → .blob for OAK-D VPU at blobconverter.luxonis.com
 ```
 
 ---
 
-## 1. CLI inference (image, video, webcam)
+## ROS 2 usage
 
-Uses `yolo_trash.detector` and optional `--weights` (default: `yolo_trash/best.pt`).
+**Workspace (ROS 2 Jazzy):** Build with `--merge-install` from workspace root, then source in every terminal:
 
 ```bash
-cd src/visual/yolo_trash 
+colcon build --packages-select yolov8_msgs trash_detection_2d --merge-install
+source install/setup.bash
+```
+
+### CLI inference
+
+```bash
 python -m yolo_trash.inference --source /path/to/image_or_video
 python -m yolo_trash.inference --source 0 --show   # webcam
 ```
 
-Or after building the workspace and sourcing `install/setup.bash`:
+### Detection node
 
-```bash
-ros2 run trash_detection_2d yolo_trash_inference -- --source /path/to/image_or_video
-```
-
----
-
-## 2. ROS 2 detection node (live camera)
-
-Subscribes to an RGB image topic and publishes **`yolov8_msgs/Yolov8Inference`** (header + list of `InferenceResult`: `class_name`, `coordinates` bbox).
-
-**Build and run** (from workspace root; use `--merge-install` and source `install/setup.bash`):
-
-```bash
-colcon build --packages-select yolov8_msgs trash_detection_2d --merge-install
-source install/setup.bash
-ros2 run trash_detection_2d yolo_trash_subscriber
-```
-
-The node subscribes to the image topic and publishes detections; it runs independently (no camera required to start). Remap topics or pass `weights` if needed.
-
-**Launch file** (with remappable args):
+Subscribes to RGB image topic, publishes `yolov8_msgs/Yolov8Inference`.
 
 ```bash
 ros2 launch trash_detection_2d detection_node.launch.py
 ```
-
-Launch arguments:
 
 | Argument           | Default                         | Description                    |
 |--------------------|---------------------------------|--------------------------------|
@@ -64,16 +67,7 @@ Launch arguments:
 | `imgsz`            | `640`                           | Input size                     |
 | `frame_id`         | `camera_color_optical_frame`    | Header frame_id if missing     |
 
-Example with remaps:
-
-```bash
-ros2 run trash_detection_2d yolo_trash_subscriber --ros-args \
-  -p image_topic:=/my_camera/image -p inference_topic:=/trash/detections
-```
-
----
-
-## 3. Bag replay publisher
+### Bag replay publisher
 
 Publishes images from a ROS 2 bag so the detection node can run offline.
 
@@ -83,16 +77,11 @@ ros2 run trash_detection_2d yolo_trash_publisher --ros-args \
   -p image_topic_out:=/camera/color/image_raw -p rate:=10.0
 ```
 
-Parameters: `bag_path` (required), `image_topic_in_bag`, `image_topic_out`, `storage_id` (default `mcap`), `rate` (Hz).
-
 ---
 
-## Training
+## Training details
 
-- **`train.py`** — Trains YOLOv8 (default base: `yolov8n.pt`) on the TACO-derived YOLO dataset.  
-  Default data: `datasets/taco_yolo/data.yaml`; output: `runs/detect/taco_yolov8/` (e.g. `weights/best.pt`).
-
-- **`dataset.py`** — Builds `datasets/taco_yolo` from TACO (clone + annotations). Converts COCO-style annotations to YOLO format and writes `data.yaml` with class names.
-
-
-Use the produced `best.pt` as `--weights` for the subscriber or CLI.
+- **`train.py`** — Trains YOLOv8 (base: `yolov8n.pt`) on TACO + optional hard negatives via `--extra-data`.  
+  Output: `runs/detect/taco_yolov8/weights/best.pt`.
+- **`dataset.py`** — Builds `datasets/taco_yolo` from TACO. Converts COCO annotations to YOLO format.
+- **`export_onnx.py`** — Exports `.pt` → `.onnx` for VPU deployment.
