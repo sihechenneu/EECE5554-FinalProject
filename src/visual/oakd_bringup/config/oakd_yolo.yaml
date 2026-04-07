@@ -39,4 +39,4 @@
       i_resolution: '400P'
     use_sim_time: false
     nn:
-      i_nn_config_path: "yolov8.json"
+      i_nn_config_path: "trash_0406.json"
