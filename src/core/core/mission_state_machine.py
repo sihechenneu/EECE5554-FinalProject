@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""Mission orchestration.
+
+PickUp goals use a fixed point in ``px100/base_link`` (same defaults as
+``scripts/standalone_pickup.py``). Vision/map data is only used to navigate and
+align the robot; the arm IK target is not taken from vision.
+"""
 import rclpy
 import rclpy.time
 from rclpy.node import Node
@@ -80,7 +86,13 @@ class MissionStateMachine(Node):
         # frame (320x320) to trigger pickup.  Lower-right = arm's reach zone.
         self.declare_parameter('pickup_bbox_x_min', 270.0)  # right side of 320-wide frame (~84%)
         self.declare_parameter('pickup_bbox_y_min', 285.0)  # lower part of 320-tall frame (~89%)
-        
+        self.declare_parameter('max_object_size', 0.15)     # max 3D bbox dimension (m) — PincherX 100 gripper limit
+        # PickUp: fixed grasp target in arm base frame (matches standalone_pickup defaults).
+        self.declare_parameter('pickup_target_frame', 'px100/base_link')
+        self.declare_parameter('pickup_target_x', 0.18)
+        self.declare_parameter('pickup_target_y', 0.0)
+        self.declare_parameter('pickup_target_z', -0.11)
+
         # Filter
         self.filter = DetectionFilter(time_window=2.0, required_hits=8, max_variance=0.05)
         
@@ -228,6 +240,21 @@ class MissionStateMachine(Node):
                     cam_y = det.results[0].pose.pose.position.y
                     cam_z = det.results[0].pose.pose.position.z
 
+                    # Estimate real-world object size from pixel bbox + depth
+                    # bbox.size is in pixels (NN input frame); convert via depth and FOV
+                    # OAK-D HFOV ~69°, preview 640px → meters_per_pixel = 2*depth*tan(hfov/2)/width
+                    if cam_z > 0.01:
+                        m_per_px = 2.0 * cam_z * math.tan(math.radians(69.0 / 2.0)) / 640.0
+                        real_w = det.bbox.size.x * m_per_px
+                        real_h = det.bbox.size.y * m_per_px
+                        max_allowed = self.get_parameter('max_object_size').value
+                        if max(real_w, real_h) > max_allowed:
+                            self.get_logger().info(
+                                f'Skipping oversized object: class="{cls}" '
+                                f'est_size=({real_w:.2f}, {real_h:.2f})m > limit={max_allowed:.2f}m'
+                            )
+                            continue
+
                     # Transform detection from camera frame to map frame
                     map_pt = self._transform_to_map(cam_x, cam_y, cam_z, msg.header)
                     if map_pt is None:
@@ -366,6 +393,8 @@ class MissionStateMachine(Node):
                 self.transition_to(MainState.PATROL)
                 
         elif self.state == MainState.PATROL:
+            if time.time() < self._nav_reject_backoff_until:
+                return
             if not self.action_in_progress and self.map_data is not None:
                 width = self.map_data.info.width
                 height = self.map_data.info.height
@@ -496,11 +525,20 @@ class MissionStateMachine(Node):
             if not self.action_in_progress and self.target_position is not None:
                 self.action_in_progress = True
                 goal_msg = PickUp.Goal()
-                goal_msg.target_position.x = float(self.target_position[0])
-                goal_msg.target_position.y = float(self.target_position[1])
-                goal_msg.target_position.z = float(self.target_position[2])
-                
-                self.get_logger().info("Sending pickup goal to arm controller...")
+                goal_msg.target_position.x = float(
+                    self.get_parameter('pickup_target_x').value)
+                goal_msg.target_position.y = float(
+                    self.get_parameter('pickup_target_y').value)
+                goal_msg.target_position.z = float(
+                    self.get_parameter('pickup_target_z').value)
+
+                gframe = self.get_parameter('pickup_target_frame').value
+                self.get_logger().info(
+                    f'Sending PickUp goal (fixed, frame={gframe}): '
+                    f'({goal_msg.target_position.x:.3f}, '
+                    f'{goal_msg.target_position.y:.3f}, '
+                    f'{goal_msg.target_position.z:.3f}) — same as standalone_pickup'
+                )
                 if not self.pickup_client.server_is_ready():
                     self.get_logger().warn("PickUp server not ready — retrying next tick.")
                     self.action_in_progress = False
@@ -634,6 +672,11 @@ class MissionStateMachine(Node):
             self.action_in_progress = False
             return
 
+        if not self.action_in_progress:
+            # A state transition already happened (e.g. VISUAL_SERVO triggered). Cancel immediately.
+            goal_handle.cancel_goal_async()
+            return
+
         self._nav_goal_handle = goal_handle
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(
@@ -642,6 +685,11 @@ class MissionStateMachine(Node):
         
     def _nav_goal_result_callback(self, future, next_state_on_success, next_state_on_fail):
         from action_msgs.msg import GoalStatus
+        
+        if not self.action_in_progress:
+            self.get_logger().info('Nav goal result arrived, but action no longer in progress. Ignoring.')
+            return
+            
         self._nav_goal_handle = None
         status = future.result().status
         if status == GoalStatus.STATUS_SUCCEEDED:
@@ -656,6 +704,7 @@ class MissionStateMachine(Node):
                 GoalStatus.STATUS_ABORTED: 'ABORTED',
             }.get(status, f'UNKNOWN({status})')
             self.get_logger().warn(f'Nav goal {status_name}. Transitioning to {next_state_on_fail.name}')
+            self._nav_reject_backoff_until = time.time() + 5.0
             self.transition_to(next_state_on_fail)
         
     def _send_pickup_goal(self, goal_msg):
