@@ -4,6 +4,4 @@ build/
 data/
 install/
 log/
-TACO/
 runs/
-src/visual/yolo_trash/runs/
