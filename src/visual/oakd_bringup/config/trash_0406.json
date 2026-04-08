@@ -7,7 +7,7 @@
         "output_format": "detection",
         "NN_family": "YOLO",
         "NN_specific_metadata": {
-            "classes": 80,
+            "classes": 7,
             "coordinates": 4,
             "anchors": [],
             "anchor_masks": {},
