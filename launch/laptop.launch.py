@@ -25,6 +25,8 @@ from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import PathJoinSubstitution
 
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 
@@ -38,6 +40,8 @@ def generate_launch_description():
 
     _custom_nav2_yaml = os.path.join(_cfg, 'nav2.yaml')
     _custom_slam_yaml = os.path.join(_cfg, 'slam.yaml')
+
+    use_sim_time = LaunchConfiguration('use_sim_time', default='false')
 
     # ── Crash handler ─────────────────────────────────────────────────────
     CRASH_IGNORE_SUBSTRINGS = ['wait_for', 'tf2_echo']
@@ -80,7 +84,7 @@ def generate_launch_description():
                 PathJoinSubstitution([pkg_tb4_nav, 'launch', 'slam.launch.py'])
             ),
             launch_arguments=[
-                ('use_sim_time', 'false'),
+                ('use_sim_time', use_sim_time),
                 ('sync', 'true'),
                 ('params', _custom_slam_yaml),
             ],
@@ -112,7 +116,7 @@ def generate_launch_description():
                 os.path.join(_this_dir, 'nav2_custom.launch.py')
             ),
             launch_arguments=[
-                ('use_sim_time', 'false'),
+                ('use_sim_time', use_sim_time),
                 ('params_file', _custom_nav2_yaml),
             ],
         ),
@@ -172,7 +176,9 @@ def generate_launch_description():
             package='core',
             executable='px100_arm_controller',
             name='px100_arm_controller',
+            namespace='px100',
             output='screen',
+            remappings=[('pickup_trash', '/pickup_trash')],
         ),
         TimerAction(
             period=15.0,
@@ -185,7 +191,7 @@ def generate_launch_description():
                     output='screen',
                     parameters=[
                         os.path.join(pkg_explore, 'config', 'params.yaml'),
-                        {'use_sim_time': False},
+                        {'use_sim_time': use_sim_time},
                     ],
                     remappings=[('/tf', 'tf'), ('/tf_static', 'tf_static')],
                 ),
@@ -194,7 +200,10 @@ def generate_launch_description():
     ]
 
     # ── Assemble ──────────────────────────────────────────────────────────
-    ld = LaunchDescription()
+    ld = LaunchDescription([
+        DeclareLaunchArgument('use_sim_time', default_value='false',
+                              description='Use simulation (bag) clock'),
+    ])
     ld.add_action(crash_handler)
     ld.add_action(LogInfo(msg='[laptop] ===== Laptop Launch: Compute Nodes ====='))
 

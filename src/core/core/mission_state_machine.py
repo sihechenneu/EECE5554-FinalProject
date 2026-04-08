@@ -12,9 +12,10 @@ from tf2_geometry_msgs import do_transform_point
 from std_msgs.msg import Bool
 from sensor_msgs.msg import BatteryState
 from vision_msgs.msg import Detection3DArray
-from geometry_msgs.msg import PoseStamped, Point, PointStamped
+from geometry_msgs.msg import PoseStamped, Point, PointStamped, Twist, TwistStamped
 from nav_msgs.msg import OccupancyGrid, Odometry
 from nav2_msgs.action import NavigateToPose, Spin
+from nav2_msgs.msg import SpeedLimit
 from irobot_create_msgs.action import Dock, Undock
 from irobot_create_msgs.msg import DockStatus
 from core_interfaces.action import PickUp
@@ -28,12 +29,13 @@ import time
 class MainState(Enum):
     UNDOCK = 0
     EXPLORE = 1
-    APPROACH = 2
-    PICK_UP = 3
-    DEPOSIT = 4
-    DOCK = 5
-    CHARGING = 6
-    PATROL = 7
+    NAV_APPROACH = 2
+    VISUAL_SERVO = 3
+    PICK_UP = 4
+    DEPOSIT = 5
+    DOCK = 6
+    CHARGING = 7
+    PATROL = 8
 
 class DetectionFilter:
     def __init__(self, time_window=1.0, required_hits=5, max_variance=0.05):
@@ -72,6 +74,12 @@ class MissionStateMachine(Node):
         self.declare_parameter('low_battery_threshold', 0.15)
         self.declare_parameter('recharge_threshold', 0.90)
         self.declare_parameter('approach_distance', 0.3) # 30cm away from target
+        self.declare_parameter('approach_slow_distance', 0.50)
+        self.declare_parameter('approach_slow_speed', 0.05)    # 10 cm/s when close
+        # Pickup zone: bbox center must be in this region of the NN input
+        # frame (320x320) to trigger pickup.  Lower-right = arm's reach zone.
+        self.declare_parameter('pickup_bbox_x_min', 270.0)  # right side of 320-wide frame (~84%)
+        self.declare_parameter('pickup_bbox_y_min', 285.0)  # lower part of 320-tall frame (~89%)
         
         # Filter
         self.filter = DetectionFilter(time_window=2.0, required_hits=8, max_variance=0.05)
@@ -91,6 +99,8 @@ class MissionStateMachine(Node):
         
         # Publishers
         self.explore_pub = self.create_publisher(Bool, '/explore/resume', 1)
+        self.speed_limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 1)
+        self.cmd_vel_pub = self.create_publisher(TwistStamped, '/cmd_vel', 1)
         
         # Action Clients
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=self.cb_group)
@@ -109,6 +119,9 @@ class MissionStateMachine(Node):
         self.low_battery_triggered = False
         self._detection_count = 0    # total detections received (any state)
         self._explore_tick = 0       # ticks in EXPLORE state for heartbeat
+        self._nav_goal_handle = None # active nav goal (for cancellation)
+        self._approach_stale_count = 0  # consecutive approach ticks without progress
+        self._approach_last_dist = None
         
         self.map_data = None
         self.last_pose = None
@@ -133,10 +146,9 @@ class MissionStateMachine(Node):
         pt.point.y = float(y)
         pt.point.z = float(z)
         try:
-            # Use latest available transform — Pi and laptop clocks may be
-            # slightly out of sync, so exact timestamp lookups fail.
+            # Look up immediate transform with 0.0s timeout to prevent single-executor lockup
             tf = self.tf_buffer.lookup_transform(
-                'map', header.frame_id, rclpy.time.Time(), Duration(seconds=0.5)
+                'map', header.frame_id, rclpy.time.Time(), Duration(seconds=0.0)
             )
             pt_map = do_transform_point(pt, tf)
             return pt_map.point.x, pt_map.point.y, pt_map.point.z
@@ -151,6 +163,58 @@ class MissionStateMachine(Node):
             self.get_logger().debug(
                 f'Received {n} detection(s) (total: {self._detection_count})'
             )
+
+        if self.state == MainState.VISUAL_SERVO:
+            best_det = None
+            best_score = -1
+            for det in msg.detections:
+                if det.results and det.results[0].hypothesis.score > 0.5:
+                    if det.results[0].hypothesis.score > best_score:
+                        best_score = det.results[0].hypothesis.score
+                        best_det = det
+            
+            if best_det is not None:
+                self._last_servo_time = time.time()
+                cx = best_det.bbox.center.position.x
+                cy = best_det.bbox.center.position.y
+                target_x = self.get_parameter('pickup_bbox_x_min').value + 10.0
+                target_y = self.get_parameter('pickup_bbox_y_min').value + 10.0
+                
+                err_x = target_x - cx
+                err_y = target_y - cy
+                
+                if cx >= target_x - 10 and cy >= target_y - 10:
+                    self.get_logger().info('Object directly in target pickup zone! Stopping and picking up.')
+                    stop_msg = TwistStamped()
+                    stop_msg.header.stamp = self.get_clock().now().to_msg()
+                    stop_msg.header.frame_id = 'base_link'
+                    self.cmd_vel_pub.publish(stop_msg)
+                    self.transition_to(MainState.PICK_UP)
+                    return
+                
+                # Proportional logic for Twist
+                kp_linear = 0.001
+                kp_angular = 0.003
+                v_lin = err_y * kp_linear
+                v_ang = err_x * kp_angular
+                
+                v_lin = max(-0.01, min(0.04, v_lin)) # limit negative vel to prevent shaking
+                v_ang = max(-0.1, min(0.1, v_ang))
+                twist_msg = TwistStamped()
+                twist_msg.header.stamp = self.get_clock().now().to_msg()
+                twist_msg.header.frame_id = 'base_link'
+                twist_msg.twist.linear.x = v_lin
+                twist_msg.twist.angular.z = v_ang
+                self.cmd_vel_pub.publish(twist_msg)
+            else:
+                # Blindly back up: if the camera lost the object because it got too close,
+                # slowly reversing might bring it back into the bottom of the frame.
+                twist_msg = TwistStamped()
+                twist_msg.header.stamp = self.get_clock().now().to_msg()
+                twist_msg.header.frame_id = 'base_link'
+                twist_msg.twist.linear.x = -0.02
+                self.cmd_vel_pub.publish(twist_msg)
+            return
 
         if self.state not in (MainState.EXPLORE, MainState.PATROL):
             return
@@ -182,10 +246,10 @@ class MissionStateMachine(Node):
                         self.get_logger().info(
                             f'Target locked at map ({stable_pos[0]:.2f}, '
                             f'{stable_pos[1]:.2f}, {stable_pos[2]:.2f}) — '
-                            f'switching to APPROACH'
+                            f'switching to NAV_APPROACH'
                         )
                         self.target_position = stable_pos
-                        self.transition_to(MainState.APPROACH)
+                        self.transition_to(MainState.NAV_APPROACH)
                         break
                         
     def battery_cb(self, msg):
@@ -225,9 +289,26 @@ class MissionStateMachine(Node):
             
     def transition_to(self, new_state):
         self.get_logger().info(f"Transitioning: {self.state.name} -> {new_state.name}")
+
+        # Clear speed limit when leaving NAV_APPROACH
+        if self.state == MainState.NAV_APPROACH and new_state != MainState.NAV_APPROACH:
+            limit = SpeedLimit()
+            limit.speed_limit = 0.0  # 0 = no limit
+            limit.percentage = True
+            self.speed_limit_pub.publish(limit)
+
         self.state = new_state
         self.action_in_progress = False
         
+        # Initialize servo timeout to now so the watchdog immediately starts monitoring
+        if new_state == MainState.VISUAL_SERVO:
+            self._last_servo_time = time.time()
+        
+        # Prevent action overlaps / state tearing by enforcing cleanup
+        if self._nav_goal_handle is not None:
+             self._nav_goal_handle.cancel_goal_async()
+             self._nav_goal_handle = None
+
         if new_state not in (MainState.EXPLORE, MainState.UNDOCK, MainState.CHARGING):
             # Tell m-explore to pause permanently
             msg = Bool()
@@ -327,7 +408,26 @@ class MissionStateMachine(Node):
                     return
                 self._send_nav_goal(goal_msg, MainState.PATROL, MainState.PATROL)
                 
-        elif self.state == MainState.APPROACH:
+        elif self.state == MainState.NAV_APPROACH:
+            if self.target_position is not None:
+                try:
+                    tf = self.tf_buffer.lookup_transform(
+                        'map', 'base_link', rclpy.time.Time(), Duration(seconds=0.0)
+                    )
+                    rx = tf.transform.translation.x
+                    ry = tf.transform.translation.y
+                    dist_to_target = math.hypot(
+                        float(self.target_position[0]) - rx,
+                        float(self.target_position[1]) - ry)
+                    slow_dist = self.get_parameter('approach_slow_distance').value
+                    if dist_to_target < slow_dist:
+                        limit = SpeedLimit()
+                        limit.speed_limit = self.get_parameter('approach_slow_speed').value
+                        limit.percentage = False
+                        self.speed_limit_pub.publish(limit)
+                except Exception:
+                    pass
+
             if time.time() < self._nav_reject_backoff_until:
                 return
             if not self.action_in_progress and self.target_position is not None:
@@ -335,10 +435,9 @@ class MissionStateMachine(Node):
 
                 tx, ty = float(self.target_position[0]), float(self.target_position[1])
 
-                # Get current robot position in map frame
                 try:
                     tf = self.tf_buffer.lookup_transform(
-                        'map', 'base_link', rclpy.time.Time(), Duration(seconds=0.5)
+                        'map', 'base_link', rclpy.time.Time(), Duration(seconds=0.0)
                     )
                     rx = tf.transform.translation.x
                     ry = tf.transform.translation.y
@@ -347,22 +446,28 @@ class MissionStateMachine(Node):
                     self.action_in_progress = False
                     return
 
-                # Compute approach pose: back off from target along robot→target line
                 dx, dy = tx - rx, ty - ry
                 dist = math.hypot(dx, dy)
-                approach_dist = self.get_parameter('approach_distance').value
 
-                if dist > approach_dist:
-                    # Goal is approach_dist behind the target, along the approach vector
-                    scale = (dist - approach_dist) / dist
-                    gx = rx + dx * scale
-                    gy = ry + dy * scale
-                else:
-                    # Already closer than approach_dist — drive straight to target
-                    gx, gy = tx, ty
+                if self._approach_last_dist is not None:
+                    if abs(dist - self._approach_last_dist) < 0.03:
+                        self._approach_stale_count += 1
+                    else:
+                        self._approach_stale_count = 0
+                self._approach_last_dist = dist
 
-                # Orient the robot to face the target
+                if dist < 0.60 or self._approach_stale_count >= 3:
+                    self.get_logger().info(f"Within {dist:.2f}m of target (stale={self._approach_stale_count}) — switching to VISUAL_SERVO")
+                    self._approach_stale_count = 0
+                    self._approach_last_dist = None
+                    self.transition_to(MainState.VISUAL_SERVO)
+                    return
+
                 yaw = math.atan2(dy, dx)
+                offset = 0.10
+                gx = tx + offset * math.sin(yaw)
+                gy = ty - offset * math.cos(yaw)
+
                 goal_msg = NavigateToPose.Goal()
                 goal_msg.pose.header.frame_id = 'map'
                 goal_msg.pose.pose.position.x = gx
@@ -370,15 +475,22 @@ class MissionStateMachine(Node):
                 goal_msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
                 goal_msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
 
-                self.get_logger().info(
-                    f"Approaching target at map ({tx:.2f}, {ty:.2f}), "
-                    f"nav goal ({gx:.2f}, {gy:.2f}), dist={dist:.2f}m"
-                )
+                self.get_logger().info(f"Nav approaches target map ({tx:.2f}, {ty:.2f}), dist={dist:.2f}m")
                 if not self.nav_client.server_is_ready():
                     self.get_logger().warn("Nav2 server not ready — retrying next tick.")
                     self.action_in_progress = False
                     return
-                self._send_nav_goal(goal_msg, MainState.PICK_UP, MainState.EXPLORE)
+                self._send_nav_goal(goal_msg, MainState.NAV_APPROACH, MainState.NAV_APPROACH)
+
+        elif self.state == MainState.VISUAL_SERVO:
+            timeout = getattr(self, '_last_servo_time', 0)
+            if timeout > 0 and time.time() - timeout > 4.0:
+                self.get_logger().warn("Lost sight of object for 4s! Yielding VISUAL_SERVO back to NAV_APPROACH.")
+                stop_msg = TwistStamped()
+                stop_msg.header.stamp = self.get_clock().now().to_msg()
+                stop_msg.header.frame_id = 'base_link'
+                self.cmd_vel_pub.publish(stop_msg)
+                self.transition_to(MainState.NAV_APPROACH)
                 
         elif self.state == MainState.PICK_UP:
             if not self.action_in_progress and self.target_position is not None:
@@ -441,8 +553,14 @@ class MissionStateMachine(Node):
         result_future.add_done_callback(self._dock_result_callback)
 
     def _dock_result_callback(self, future):
-        self.get_logger().info('Docking complete. Waiting for battery to recharge...')
-        self.transition_to(MainState.CHARGING)
+        from action_msgs.msg import GoalStatus
+        status = future.result().status
+        if status == GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().info('Docking complete. Waiting for battery to recharge...')
+            self.transition_to(MainState.CHARGING)
+        else:
+            self.get_logger().error(f'Dock goal failed with status {status}.')
+            self.action_in_progress = False
 
     def _spin_goal_response_callback(self, future):
         try:
@@ -459,7 +577,11 @@ class MissionStateMachine(Node):
         result_future.add_done_callback(self._spin_result_callback)
 
     def _spin_result_callback(self, future):
-        self.get_logger().info('180° spin complete. Starting exploration.')
+        from action_msgs.msg import GoalStatus
+        if future.result().status == GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().info('180° spin complete. Starting exploration.')
+        else:
+            self.get_logger().warn('180° spin failed. Starting exploration anyway.')
         self.transition_to(MainState.EXPLORE)
 
     def _undock_goal_response_callback(self, future):
@@ -477,7 +599,11 @@ class MissionStateMachine(Node):
         result_future.add_done_callback(self._undock_result_callback)
 
     def _undock_result_callback(self, future):
-        self.get_logger().info('Undocking complete. Starting exploration.')
+        from action_msgs.msg import GoalStatus
+        if future.result().status == GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().info('Undocking complete. Starting exploration.')
+        else:
+            self.get_logger().warn('Undocking failed. Starting exploration anyway.')
         self.transition_to(MainState.EXPLORE)
 
     def _tf_map_ready(self):
@@ -485,7 +611,7 @@ class MissionStateMachine(Node):
         Guards nav goals from being sent during the TF gap right after undocking."""
         try:
             self.tf_buffer.lookup_transform(
-                'map', 'base_link', rclpy.time.Time(), Duration(seconds=0.5)
+                'map', 'base_link', rclpy.time.Time(), Duration(seconds=0.0)
             )
             return True
         except Exception:
@@ -508,6 +634,7 @@ class MissionStateMachine(Node):
             self.action_in_progress = False
             return
 
+        self._nav_goal_handle = goal_handle
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(
             lambda future_obj: self._nav_goal_result_callback(future_obj, next_state_on_success, next_state_on_fail)
@@ -515,13 +642,17 @@ class MissionStateMachine(Node):
         
     def _nav_goal_result_callback(self, future, next_state_on_success, next_state_on_fail):
         from action_msgs.msg import GoalStatus
+        self._nav_goal_handle = None
         status = future.result().status
         if status == GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().info(f'Nav goal succeeded. Transitioning to {next_state_on_success.name}')
             self.transition_to(next_state_on_success)
+        elif status == GoalStatus.STATUS_CANCELED:
+            # Intentional cancellation (e.g. pickup zone reached) —
+            # don't transition; the canceller already set the next state.
+            self.get_logger().info('Nav goal canceled (intentional).')
         else:
             status_name = {
-                GoalStatus.STATUS_CANCELED: 'CANCELED',
                 GoalStatus.STATUS_ABORTED: 'ABORTED',
             }.get(status, f'UNKNOWN({status})')
             self.get_logger().warn(f'Nav goal {status_name}. Transitioning to {next_state_on_fail.name}')

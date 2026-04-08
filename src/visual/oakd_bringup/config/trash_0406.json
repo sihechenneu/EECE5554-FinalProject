@@ -1,6 +1,6 @@
 {
     "model": {
-        "model_name": "yolov8n.blob",
+        "model_name": "trash_0406.blob",
         "zoo": "path"
     },
     "nn_config": {
@@ -12,7 +12,7 @@
             "anchors": [],
             "anchor_masks": {},
             "iou_threshold": 0.45,
-            "confidence_threshold": 0.35
+            "confidence_threshold": 0.65
         }
     },
     "mappings": {
