@@ -371,7 +371,8 @@
         <button type="button" data-preset="home">Home</button>
         <button type="button" data-preset="ready">Ready</button>
         <button type="button" id="preGrepBtn" title="Move to Pre-Grep (shoulder -> elbow -> wrist_angle)">Pre-Grep</button>
-        <button type="button" id="placeBtn" class="primary" title="Run place sequence: Lift → Rotate → Place → Release → Home">Place</button>
+        <button type="button" id="e2eBtn" title="End-to-end: Sleep → Home → Open gripper → Pre-Grep → shoulder lower ×1 → Close gripper → Place (ends in Sleep, gripper open)">E2E</button>
+        <button type="button" id="placeBtn" class="primary" title="Run place sequence: Lift → Rotate → PlaceHigh → Release → Sleep; gripper stays open (pregrep_place)">Place</button>
       </div>
     </div>
   </div>
@@ -427,14 +428,153 @@
       return new Promise(resolve => setTimeout(resolve, ms));
     }
 
-    async function waitForJoint(name, target, toleranceRad = 0.05, timeoutMs = 4500) {
+    /** pollMs: smaller = snappier checks (used for E2E pre-Place 2× faster pacing). */
+    async function waitForJoint(name, target, toleranceRad = 0.05, timeoutMs = 4500, pollMs = 100) {
       const start = Date.now();
       while (Date.now() - start < timeoutMs) {
         const actual = actualJointValues[name];
         if (actual != null && Math.abs(actual - target) <= toleranceRad) return true;
-        await sleep(100);
+        await sleep(pollMs);
       }
       return false;
+    }
+
+    /** Pre-Place E2E pacing: half delays, looser joint “arrived” checks, faster polling. */
+    const E2E_FAST = {
+      pause(ms) { return sleep(ms * 0.5); },
+      waitTol: 0.12,
+      waitTimeout: 4500,
+      pollMs: 50,
+      preGrepSleep: 25,
+      /** Open-gripper only: short settle then loose “open enough” check (faster than full travel wait). */
+      gripperOpenTurbo: { settleMs: 160, tol: 0.26, timeoutMs: 1000, pollMs: 25 },
+      /** Sleep/Home at E2E start: looser tolerance, shorter cap, fast poll; waits run in parallel. */
+      startRush: { waitTol: 0.2, waitTimeout: 2400, pollMs: 25 },
+    };
+
+    /** One-shot joint step matching arrow buttons (delta > 0 = “Lower” for shoulder/elbow/wrist). */
+    async function nudgeJoint(name, delta) {
+      if (!robotInfo) return null;
+      const idx = robotInfo.joint_names.indexOf(name);
+      if (idx < 0) return null;
+      const low = robotInfo.joint_lower_limits[idx] ?? -3.14;
+      const high = robotInfo.joint_upper_limits[idx] ?? 3.14;
+      const currentCmd = jointValues[name];
+      const actual = actualJointValues[name];
+      const STUCK_THRESHOLD = 0.2;
+
+      if (actual != null) {
+        if (delta > 0 && (currentCmd - actual) > STUCK_THRESHOLD) {
+          showError(`Safety Guard: Motor '${name}' is blocked or heavily lagging. Cannot move further forward.`);
+          return null;
+        }
+        if (delta < 0 && (actual - currentCmd) > STUCK_THRESHOLD) {
+          showError(`Safety Guard: Motor '${name}' is blocked or heavily lagging. Cannot move further backward.`);
+          return null;
+        }
+      }
+
+      const v = Math.max(low, Math.min(high, currentCmd + delta));
+      jointValues[name] = v;
+      const span = document.querySelector(`.joint-value[data-joint="${name}"]`);
+      if (span) span.textContent = v.toFixed(3);
+      lastCommandTimePerJoint[name] = Date.now();
+      showError('');
+      await API.jointSingle(name, v);
+      return v;
+    }
+
+    /**
+     * @param fast - E2E-style tolerance/poll when true
+     * @param opts.startRush - first E2E poses only: faster + parallel joint waits (arm starts moving sooner)
+     */
+    async function applyPresetAsync(presetName, fast = false, opts = {}) {
+      const cmd = PRESETS[presetName];
+      if (!cmd || !robotInfo) return;
+      const names = robotInfo.joint_names;
+      names.forEach((name, i) => {
+        if (cmd[i] != null) {
+          jointValues[name] = cmd[i];
+          const span = document.querySelector(`.joint-value[data-joint="${name}"]`);
+          if (span) span.textContent = Number(cmd[i]).toFixed(3);
+        }
+      });
+      const armNames = names.filter(n => n !== 'gripper' && n !== 'left_finger');
+      const armCmd = armNames.map(n => jointValues[n] ?? 0);
+      const gripperIdx = names.indexOf('gripper');
+      const t = Date.now();
+      if (armCmd.length) {
+        await API.jointGroup('arm', armCmd);
+        armNames.forEach(n => { lastCommandTimePerJoint[n] = t; });
+      }
+      if (gripperIdx >= 0 && cmd[gripperIdx] != null) {
+        await API.jointSingle('gripper', cmd[gripperIdx]);
+        lastCommandTimePerJoint['gripper'] = t;
+      }
+      const rush = !!opts.startRush;
+      const sr = E2E_FAST.startRush;
+      const tol = rush ? sr.waitTol : (fast ? E2E_FAST.waitTol : 0.06);
+      const timeout = rush ? sr.waitTimeout : (fast ? E2E_FAST.waitTimeout : 4500);
+      const poll = rush ? sr.pollMs : (fast ? E2E_FAST.pollMs : 100);
+      const gripTol = rush ? 0.18 : (fast ? 0.12 : 0.08);
+
+      if (rush) {
+        const armWaits = armNames.map((n) => {
+          const i = names.indexOf(n);
+          if (i >= 0 && cmd[i] != null) return waitForJoint(n, cmd[i], tol, timeout, poll);
+          return Promise.resolve(true);
+        });
+        const gripWait = (gripperIdx >= 0 && cmd[gripperIdx] != null)
+          ? waitForJoint('gripper', cmd[gripperIdx], gripTol, timeout, poll)
+          : Promise.resolve(true);
+        await Promise.all([...armWaits, gripWait]);
+      } else {
+        for (const n of armNames) {
+          const i = names.indexOf(n);
+          if (i >= 0 && cmd[i] != null) {
+            await waitForJoint(n, cmd[i], tol, timeout, poll);
+          }
+        }
+        if (gripperIdx >= 0 && cmd[gripperIdx] != null) {
+          await waitForJoint('gripper', cmd[gripperIdx], gripTol, timeout, poll);
+        }
+      }
+    }
+
+    /**
+     * @param fast - use E2E-style waits when true
+     * @param turboOpen - E2E only: brief settle + looser tolerance so “open enough” completes sooner
+     */
+    async function sendGripperOpenAsync(fast = false, turboOpen = false) {
+      if (!robotInfo) return;
+      const names = robotInfo.joint_names;
+      const gi = names.indexOf('gripper');
+      const upper = gi >= 0 ? (robotInfo.joint_upper_limits[gi] ?? 0.8) : 0.8;
+      const openTarget = upper * 0.95;
+      lastCommandTimePerJoint['gripper'] = Date.now();
+      jointValues['gripper'] = 1.0;
+      await API.jointSingle('gripper', 1.0);
+      if (turboOpen) {
+        const g = E2E_FAST.gripperOpenTurbo;
+        await sleep(g.settleMs);
+        const looseTarget = upper * 0.82;
+        await waitForJoint('gripper', looseTarget, g.tol, g.timeoutMs, g.pollMs);
+        return;
+      }
+      const tol = fast ? 0.14 : 0.08;
+      const timeout = fast ? E2E_FAST.waitTimeout : 4500;
+      const poll = fast ? E2E_FAST.pollMs : 100;
+      await waitForJoint('gripper', openTarget, tol, timeout, poll);
+    }
+
+    async function sendGripperCloseAsync(fast = false) {
+      lastCommandTimePerJoint['gripper'] = Date.now();
+      jointValues['gripper'] = 0.0;
+      await API.jointSingle('gripper', 0.0);
+      const tol = fast ? 0.12 : 0.08;
+      const timeout = fast ? E2E_FAST.waitTimeout : 4500;
+      const poll = fast ? E2E_FAST.pollMs : 100;
+      await waitForJoint('gripper', 0.05, tol, timeout, poll);
     }
 
     async function moveJointSingleTo(name, targetRad) {
@@ -446,7 +586,13 @@
       await API.jointSingle(name, targetRad);
     }
 
-    async function applyPreGrepPose() {
+    async function applyPreGrepPose(options = {}) {
+      const fast = !!options.fast;
+      const gap = fast ? E2E_FAST.preGrepSleep : 50;
+      const tol = fast ? E2E_FAST.waitTol : 0.06;
+      const timeout = fast ? E2E_FAST.waitTimeout : 4500;
+      const poll = fast ? E2E_FAST.pollMs : 100;
+
       // Pose setpoints (radians).
       const pose = {
         waist: 0.000,
@@ -458,18 +604,18 @@
       showError('');
       // Move waist first to establish geometry, then follow the requested sequence.
       await moveJointSingleTo('waist', pose.waist);
-      await sleep(50);
+      await sleep(gap);
 
       await moveJointSingleTo('shoulder', pose.shoulder);
-      await waitForJoint('shoulder', pose.shoulder, 0.06, 4500);
-      await sleep(50);
+      await waitForJoint('shoulder', pose.shoulder, tol, timeout, poll);
+      await sleep(gap);
 
       await moveJointSingleTo('elbow', pose.elbow);
-      await waitForJoint('elbow', pose.elbow, 0.06, 4500);
-      await sleep(50);
+      await waitForJoint('elbow', pose.elbow, tol, timeout, poll);
+      await sleep(gap);
 
       await moveJointSingleTo('wrist_angle', pose.wrist_angle);
-      await waitForJoint('wrist_angle', pose.wrist_angle, 0.06, 4500);
+      await waitForJoint('wrist_angle', pose.wrist_angle, tol, timeout, poll);
     }
 
     function showError(msg) {
@@ -680,7 +826,48 @@
     });
 
     document.getElementById('preGrepBtn').addEventListener('click', () => {
-      applyPreGrepPose().catch(err => showError(String(err || 'Pre-Grep failed')));
+      applyPreGrepPose({ fast: false }).catch(err => showError(String(err || 'Pre-Grep failed')));
+    });
+
+    let e2eRunning = false;
+    document.getElementById('e2eBtn').addEventListener('click', async () => {
+      if (e2eRunning || !robotInfo) return;
+      e2eRunning = true;
+      const btn = document.getElementById('e2eBtn');
+      const placeBtn = document.getElementById('placeBtn');
+      btn.disabled = true;
+      placeBtn.disabled = true;
+      btn.textContent = 'E2E…';
+      try {
+        showError('');
+        await applyPresetAsync('sleep', true, { startRush: true });
+        await E2E_FAST.pause(40);
+        await applyPresetAsync('home', true, { startRush: true });
+        await E2E_FAST.pause(50);
+        await sendGripperOpenAsync(true, true);
+        await E2E_FAST.pause(50);
+        await applyPreGrepPose({ fast: true });
+        await E2E_FAST.pause(50);
+        const afterNudge = await nudgeJoint('shoulder', getStep());
+        if (afterNudge === null) throw new Error('E2E: shoulder move blocked (safety guard)');
+        await E2E_FAST.pause(50);
+        // Close gripper (same as “Close gripper” button) before Place — full wait, not E2E-turbo
+        await sendGripperCloseAsync(false);
+        await sleep(200);
+        placeBtn.textContent = 'Running…';
+        await API.launchPlace();
+        showError('');
+        placeBtn.textContent = 'Place (launched)';
+        setTimeout(() => { placeBtn.textContent = 'Place'; placeBtn.disabled = false; }, 15000);
+      } catch (err) {
+        showError(String(err || 'E2E failed'));
+        placeBtn.textContent = 'Place';
+        placeBtn.disabled = false;
+      } finally {
+        e2eRunning = false;
+        btn.textContent = 'E2E';
+        btn.disabled = false;
+      }
     });
 
     document.getElementById('placeBtn').addEventListener('click', () => {

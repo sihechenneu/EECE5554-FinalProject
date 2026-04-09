@@ -4,7 +4,7 @@
 Assumes the arm is already holding an object at the current position
 (e.g. after manual Pre-Grep via the UI).
 
-Steps: Lift → Rotate → PlaceHigh → Release → Home
+Steps: Lift → Rotate → PlaceHigh → Release → Sleep (gripper stays open)
 
 Prerequisite — xs_sdk must already be running:
     ros2 launch interbotix_xsarm_control xsarm_control.launch.py robot_model:=px100
@@ -35,14 +35,14 @@ ARM_JOINTS = ['waist', 'shoulder', 'elbow', 'wrist_angle']
 # ROTATE     = [ 2.62, -0.50,  0.50,  0.50]   # ≈150° toward trash bag
 # PLACE_HIGH = [ 2.62, -0.30,  0.30,  0.30]   # over bag opening
 
-HOME       = [ 0.00,  0.00,  0.00,  0.00]   # resting
+# Matches UI preset Sleep (arm joints only): [waist, shoulder, elbow, wrist_angle]
+SLEEP      = [ 0.00, -1.88,  1.50,  0.80]
 LIFT       = [ 0.00, -0.50,  0.40,  0.10]   # raise arm above mount board
 ROTATE     = [ -2.92, -0.90,  0.25,  0.10]   # rotated, still raised high
 PLACE_HIGH = [ -3.62, -0.90,  0.20,  0.15]   # gripper raised above home level
 
 # Gripper commands (PWM effort)
 GRIPPER_OPEN_PWM  =  380
-GRIPPER_CLOSE_PWM = -380
 
 POSITION_TOLERANCE = 0.35   # rad
 SETTLE_TIMEOUT     = 8.0    # seconds
@@ -212,9 +212,9 @@ class PickAndPlace(Node):
         ok = self._grip('Release', GRIPPER_OPEN_PWM)
         if not ok: return self._abort()
 
-        # Phase 3: Return Home
-        log('>>> PHASE 3: Return Home')
-        ok = self._arm_move('Home',      HOME,       moving_ms=2000, accel_ms=300)
+        # Phase 3: Return to Sleep (folded rest pose, same as UI Sleep preset)
+        log('>>> PHASE 3: Return Sleep')
+        ok = self._arm_move('Sleep',     SLEEP,      moving_ms=2000, accel_ms=300)
 
         if not ok:
             return self._abort()

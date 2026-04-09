@@ -161,6 +161,7 @@ class Px100ControlUINode(Node):
             self.ui_port = int(p_port.string_value) if p_port.string_value else 8080
         self.latest_joint_states = {}
         self.cmd_queue = queue.Queue()
+        self._place_proc = None  # subprocess from /api/launch_place (pregrep_place)
 
         ns = f'/{self.robot_name}'
         self.joint_states_sub = self.create_subscription(
