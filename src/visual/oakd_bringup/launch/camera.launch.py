@@ -23,17 +23,20 @@ def _launch_setup(context):
     yaml_path = params_file
     with open(yaml_path, 'r') as f:
         config = yaml.safe_load(f)
-    nn_json_name = config['/oakd']['ros__parameters']['nn']['i_nn_config_path']
-    json_path = os.path.join(config_dir, nn_json_name)
-    with open(json_path, 'r') as f:
-        nn_json = json.load(f)
-    nn_json['model']['model_name'] = os.path.join(config_dir, nn_json['model']['model_name'])
-    tmp_json = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False)
-    json.dump(nn_json, tmp_json, indent=4)
-    tmp_json.close()
+    ros_params = config['/oakd']['ros__parameters']
+    nn_cfg = ros_params.get('nn')
+    if nn_cfg is not None and 'i_nn_config_path' in nn_cfg:
+        nn_json_name = nn_cfg['i_nn_config_path']
+        json_path = os.path.join(config_dir, nn_json_name)
+        with open(json_path, 'r') as f:
+            nn_json = json.load(f)
+        nn_json['model']['model_name'] = os.path.join(config_dir, nn_json['model']['model_name'])
+        tmp_json = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False)
+        json.dump(nn_json, tmp_json, indent=4)
+        tmp_json.close()
 
-    # --- Rewrite YAML with absolute JSON path ---
-    config['/oakd']['ros__parameters']['nn']['i_nn_config_path'] = tmp_json.name
+        # --- Rewrite YAML with absolute JSON path ---
+        ros_params['nn']['i_nn_config_path'] = tmp_json.name
     tmp_yaml = tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False)
     yaml.dump(config, tmp_yaml)
     tmp_yaml.close()
