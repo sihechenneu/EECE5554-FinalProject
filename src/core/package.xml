@@ -20,6 +20,9 @@
   <depend>action_msgs</depend>
   <depend>core_interfaces</depend>
   <depend>interbotix_xs_msgs</depend>
+  <depend>interbotix_xs_modules</depend>
+  <depend>interbotix_common_modules</depend>
+  <depend>python3-numpy</depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

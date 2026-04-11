@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""Mission orchestration.
+
+PickUp goals use a fixed point in ``px100/base_link`` (same defaults as
+``scripts/standalone_pickup.py``). Vision/map data is only used to navigate and
+align the robot; the arm IK target is not taken from vision.
+"""
 import rclpy
 import rclpy.time
 from rclpy.node import Node
@@ -76,11 +82,20 @@ class MissionStateMachine(Node):
         self.declare_parameter('approach_distance', 0.3) # 30cm away from target
         self.declare_parameter('approach_slow_distance', 0.50)
         self.declare_parameter('approach_slow_speed', 0.05)    # 10 cm/s when close
+        self.declare_parameter('approach_goal_search_radius_m', 0.9)
+        self.declare_parameter('approach_goal_clearance_cells', 1)
+        self.declare_parameter('nav_approach_abort_limit', 2)
         # Pickup zone: bbox center must be in this region of the NN input
         # frame (320x320) to trigger pickup.  Lower-right = arm's reach zone.
-        self.declare_parameter('pickup_bbox_x_min', 270.0)  # right side of 320-wide frame (~84%)
+        self.declare_parameter('pickup_bbox_x_min', 230.0)  # right side of 320-wide frame (~84%)
         self.declare_parameter('pickup_bbox_y_min', 285.0)  # lower part of 320-tall frame (~89%)
-        
+        self.declare_parameter('max_object_size', 0.15)     # max 3D bbox dimension (m) — PincherX 100 gripper limit
+        # PickUp: fixed grasp target in arm base frame (matches standalone_pickup defaults).
+        self.declare_parameter('pickup_target_frame', 'px100/base_link')
+        self.declare_parameter('pickup_target_x', 0.18)
+        self.declare_parameter('pickup_target_y', 0.07)
+        self.declare_parameter('pickup_target_z', -0.11)
+
         # Filter
         self.filter = DetectionFilter(time_window=2.0, required_hits=8, max_variance=0.05)
         
@@ -122,6 +137,7 @@ class MissionStateMachine(Node):
         self._nav_goal_handle = None # active nav goal (for cancellation)
         self._approach_stale_count = 0  # consecutive approach ticks without progress
         self._approach_last_dist = None
+        self._nav_approach_abort_count = 0
         
         self.map_data = None
         self.last_pose = None
@@ -228,6 +244,21 @@ class MissionStateMachine(Node):
                     cam_y = det.results[0].pose.pose.position.y
                     cam_z = det.results[0].pose.pose.position.z
 
+                    # Estimate real-world object size from pixel bbox + depth
+                    # bbox.size is in pixels (NN input frame); convert via depth and FOV
+                    # OAK-D HFOV ~69°, preview 640px → meters_per_pixel = 2*depth*tan(hfov/2)/width
+                    if cam_z > 0.01:
+                        m_per_px = 2.0 * cam_z * math.tan(math.radians(69.0 / 2.0)) / 640.0
+                        real_w = det.bbox.size.x * m_per_px
+                        real_h = det.bbox.size.y * m_per_px
+                        max_allowed = self.get_parameter('max_object_size').value
+                        if max(real_w, real_h) > max_allowed:
+                            self.get_logger().info(
+                                f'Skipping oversized object: class="{cls}" '
+                                f'est_size=({real_w:.2f}, {real_h:.2f})m > limit={max_allowed:.2f}m'
+                            )
+                            continue
+
                     # Transform detection from camera frame to map frame
                     map_pt = self._transform_to_map(cam_x, cam_y, cam_z, msg.header)
                     if map_pt is None:
@@ -299,6 +330,8 @@ class MissionStateMachine(Node):
 
         self.state = new_state
         self.action_in_progress = False
+        if new_state != MainState.NAV_APPROACH:
+            self._nav_approach_abort_count = 0
         
         # Initialize servo timeout to now so the watchdog immediately starts monitoring
         if new_state == MainState.VISUAL_SERVO:
@@ -366,6 +399,8 @@ class MissionStateMachine(Node):
                 self.transition_to(MainState.PATROL)
                 
         elif self.state == MainState.PATROL:
+            if time.time() < self._nav_reject_backoff_until:
+                return
             if not self.action_in_progress and self.map_data is not None:
                 width = self.map_data.info.width
                 height = self.map_data.info.height
@@ -467,6 +502,20 @@ class MissionStateMachine(Node):
                 offset = 0.10
                 gx = tx + offset * math.sin(yaw)
                 gy = ty - offset * math.cos(yaw)
+                snapped = self._snap_goal_to_safe_map_cell(gx, gy)
+                if snapped is not None:
+                    sx, sy = snapped
+                    shift = math.hypot(sx - gx, sy - gy)
+                    if shift > 0.03:
+                        self.get_logger().info(
+                            f'Adjusted NAV_APPROACH goal to safe map cell '
+                            f'({gx:.2f}, {gy:.2f}) -> ({sx:.2f}, {sy:.2f})'
+                        )
+                    gx, gy = sx, sy
+                else:
+                    self.get_logger().warn(
+                        'Could not find a nearby safe cell for NAV_APPROACH goal; using raw goal.'
+                    )
 
                 goal_msg = NavigateToPose.Goal()
                 goal_msg.pose.header.frame_id = 'map'
@@ -496,11 +545,20 @@ class MissionStateMachine(Node):
             if not self.action_in_progress and self.target_position is not None:
                 self.action_in_progress = True
                 goal_msg = PickUp.Goal()
-                goal_msg.target_position.x = float(self.target_position[0])
-                goal_msg.target_position.y = float(self.target_position[1])
-                goal_msg.target_position.z = float(self.target_position[2])
-                
-                self.get_logger().info("Sending pickup goal to arm controller...")
+                goal_msg.target_position.x = float(
+                    self.get_parameter('pickup_target_x').value)
+                goal_msg.target_position.y = float(
+                    self.get_parameter('pickup_target_y').value)
+                goal_msg.target_position.z = float(
+                    self.get_parameter('pickup_target_z').value)
+
+                gframe = self.get_parameter('pickup_target_frame').value
+                self.get_logger().info(
+                    f'Sending PickUp goal (fixed, frame={gframe}): '
+                    f'({goal_msg.target_position.x:.3f}, '
+                    f'{goal_msg.target_position.y:.3f}, '
+                    f'{goal_msg.target_position.z:.3f}) — same as standalone_pickup'
+                )
                 if not self.pickup_client.server_is_ready():
                     self.get_logger().warn("PickUp server not ready — retrying next tick.")
                     self.action_in_progress = False
@@ -617,6 +675,81 @@ class MissionStateMachine(Node):
         except Exception:
             return False
 
+    def _snap_goal_to_safe_map_cell(self, gx: float, gy: float) -> tuple[float, float] | None:
+        """Project a goal to the nearest safe free map cell."""
+        if self.map_data is None:
+            return None
+
+        info = self.map_data.info
+        width = int(info.width)
+        height = int(info.height)
+        res = float(info.resolution)
+        ox = float(info.origin.position.x)
+        oy = float(info.origin.position.y)
+        if width <= 0 or height <= 0 or res <= 0.0:
+            return None
+
+        grid = np.array(self.map_data.data, dtype=np.int16).reshape(height, width)
+        free = (grid == 0)
+        if not np.any(free):
+            return None
+
+        gcx = int((gx - ox) / res)
+        gcy = int((gy - oy) / res)
+        if gcx < 0 or gcx >= width or gcy < 0 or gcy >= height:
+            return None
+
+        clearance = max(0, int(self.get_parameter('approach_goal_clearance_cells').value))
+        if clearance > 0:
+            safe = free.copy()
+            for dx in range(-clearance, clearance + 1):
+                for dy in range(-clearance, clearance + 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    src_x0 = max(0, -dx)
+                    src_x1 = min(width, width - dx)
+                    src_y0 = max(0, -dy)
+                    src_y1 = min(height, height - dy)
+                    dst_x0 = max(0, dx)
+                    dst_x1 = min(width, width + dx)
+                    dst_y0 = max(0, dy)
+                    dst_y1 = min(height, height + dy)
+                    shifted = np.zeros_like(free)
+                    shifted[dst_y0:dst_y1, dst_x0:dst_x1] = free[src_y0:src_y1, src_x0:src_x1]
+                    safe &= shifted
+        else:
+            safe = free
+
+        max_r_cells = max(1, int(float(self.get_parameter('approach_goal_search_radius_m').value) / res))
+        best = None
+        best_d2 = None
+        for r in range(0, max_r_cells + 1):
+            x0 = max(0, gcx - r)
+            x1 = min(width - 1, gcx + r)
+            y0 = max(0, gcy - r)
+            y1 = min(height - 1, gcy + r)
+            for ix in range(x0, x1 + 1):
+                for iy in (y0, y1):
+                    if not safe[iy, ix]:
+                        continue
+                    d2 = (ix - gcx) ** 2 + (iy - gcy) ** 2
+                    if best_d2 is None or d2 < best_d2:
+                        best_d2 = d2
+                        best = (ix, iy)
+            for iy in range(y0 + 1, y1):
+                for ix in (x0, x1):
+                    if not safe[iy, ix]:
+                        continue
+                    d2 = (ix - gcx) ** 2 + (iy - gcy) ** 2
+                    if best_d2 is None or d2 < best_d2:
+                        best_d2 = d2
+                        best = (ix, iy)
+            if best is not None:
+                bx, by = best
+                return ox + (bx + 0.5) * res, oy + (by + 0.5) * res
+
+        return None
+
     def _send_nav_goal(self, goal_msg, next_state_on_success, next_state_on_fail):
         if time.time() < self._nav_reject_backoff_until:
             self.action_in_progress = False
@@ -634,6 +767,11 @@ class MissionStateMachine(Node):
             self.action_in_progress = False
             return
 
+        if not self.action_in_progress:
+            # A state transition already happened (e.g. VISUAL_SERVO triggered). Cancel immediately.
+            goal_handle.cancel_goal_async()
+            return
+
         self._nav_goal_handle = goal_handle
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(
@@ -642,9 +780,16 @@ class MissionStateMachine(Node):
         
     def _nav_goal_result_callback(self, future, next_state_on_success, next_state_on_fail):
         from action_msgs.msg import GoalStatus
+        
+        if not self.action_in_progress:
+            self.get_logger().info('Nav goal result arrived, but action no longer in progress. Ignoring.')
+            return
+            
         self._nav_goal_handle = None
         status = future.result().status
         if status == GoalStatus.STATUS_SUCCEEDED:
+            if self.state == MainState.NAV_APPROACH:
+                self._nav_approach_abort_count = 0
             self.get_logger().info(f'Nav goal succeeded. Transitioning to {next_state_on_success.name}')
             self.transition_to(next_state_on_success)
         elif status == GoalStatus.STATUS_CANCELED:
@@ -655,7 +800,22 @@ class MissionStateMachine(Node):
             status_name = {
                 GoalStatus.STATUS_ABORTED: 'ABORTED',
             }.get(status, f'UNKNOWN({status})')
+            if self.state == MainState.NAV_APPROACH and status == GoalStatus.STATUS_ABORTED:
+                self._nav_approach_abort_count += 1
+                limit = int(self.get_parameter('nav_approach_abort_limit').value)
+                self.get_logger().warn(
+                    f'NAV_APPROACH planner abort #{self._nav_approach_abort_count}/{limit}'
+                )
+                if self._nav_approach_abort_count >= limit:
+                    self.get_logger().warn(
+                        'Too many NAV_APPROACH planner aborts; switching to VISUAL_SERVO '
+                        'to continue local alignment instead of repeating dead-end plans.'
+                    )
+                    self._nav_approach_abort_count = 0
+                    self.transition_to(MainState.VISUAL_SERVO)
+                    return
             self.get_logger().warn(f'Nav goal {status_name}. Transitioning to {next_state_on_fail.name}')
+            self._nav_reject_backoff_until = time.time() + 5.0
             self.transition_to(next_state_on_fail)
         
     def _send_pickup_goal(self, goal_msg):

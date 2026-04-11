@@ -94,6 +94,8 @@ def main():
                         help="For stereo topic: max depth in mm for colormap (default 2000). Clipped above this.")
     parser.add_argument("--yolo-topic", type=str, default="",
                         help="Optional. Topic name for yolov8_msgs/Yolov8Inference to draw bounding boxes.")
+    parser.add_argument("--max-object-size", type=float, default=0.15,
+                        help="Max 3D bbox dimension in meters. Oversized objects drawn in red (default 0.15).")
     args = parser.parse_args()
 
     try:
@@ -195,13 +197,31 @@ def main():
                             cv2.rectangle(bgr, (x1, y1), (x2, y2), (0, 0, 255), 2)
                             cv2.putText(bgr, det.class_name, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
                     elif hasattr(latest_yolo, 'detections'):
+                        max_obj_size = args.max_object_size
                         for det in latest_yolo.detections:
                             class_id = ""
                             if len(det.results) > 0:
                                 class_id = getattr(det.results[0].hypothesis, 'class_id', "")
                                 if not class_id and hasattr(det.results[0], 'id'):
                                     class_id = str(det.results[0].id)
-                            
+
+                            # Estimate real-world size from pixel bbox + depth
+                            # bbox.size is in pixels; convert via depth and OAK-D HFOV (~69°, 640px)
+                            oversized = False
+                            real_w = real_h = max_dim = 0.0
+                            depth_z = 0.0
+                            if len(det.results) > 0 and hasattr(det.results[0], 'pose'):
+                                depth_z = abs(det.results[0].pose.pose.position.z)
+                            if depth_z > 0.01 and max_obj_size > 0:
+                                import math
+                                m_per_px = 2.0 * depth_z * math.tan(math.radians(69.0 / 2.0)) / 640.0
+                                real_w = det.bbox.size.x * m_per_px
+                                real_h = det.bbox.size.y * m_per_px
+                                max_dim = max(real_w, real_h)
+                                if max_dim > max_obj_size:
+                                    oversized = True
+                            box_color = (0, 0, 255) if oversized else (0, 255, 255)
+
                             cx = det.bbox.center.position.x
                             cy = det.bbox.center.position.y
                             sx = det.bbox.size.x if hasattr(det.bbox, 'size') else det.bbox.size_x
@@ -234,19 +254,25 @@ def main():
                             bcx_nn = int(det.bbox.center.position.x)
                             bcy_nn = int(det.bbox.center.position.y)
 
-                            cv2.rectangle(bgr, (x1, y1), (x2, y2), (0, 255, 255), 2)
+                            cv2.rectangle(bgr, (x1, y1), (x2, y2), box_color, 2)
+
+                            if oversized:
+                                cv2.putText(bgr, "OVERSIZED", (x1, y1 - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+                                sz_str = f"{real_w:.2f}x{real_h:.2f}m > {max_obj_size:.2f}m"
+                                cv2.putText(bgr, sz_str, (x1, y1 - 8), cv2.FONT_HERSHEY_PLAIN, 0.9, (0, 0, 255), 1)
 
                             if len(det.results) > 0 and hasattr(det.results[0], 'pose'):
                                 pos = det.results[0].pose.pose.position
+                                score = getattr(det.results[0].hypothesis, 'score', 0.0)
 
                                 # Attempt to parse debug info from depth_anything_v2 script
                                 parts = class_id.split('|')
                                 display_name = parts[0]
 
                                 if abs(pos.z) > 0.001:
-                                    dist_str = f"{display_name} [{pos.z:.2f}m]"
-                                    cv2.putText(bgr, dist_str, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-                                    
+                                    dist_str = f"{display_name} {score:.0%} [{pos.z:.2f}m]"
+                                    cv2.putText(bgr, dist_str, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, box_color, 2)
+
                                     if len(parts) >= 4:
                                         ai, st, scale = parts[1], parts[2], parts[3]
                                         debug_str = f"DA2:{ai} ST:{st} S:{scale}"
@@ -256,13 +282,13 @@ def main():
                                         bad_color = (0, 0, 255) if int(bad_pct) > 30 else (0, 255, 0)
                                         cv2.putText(bgr, f"Bad ST: {bad_pct}%", (x1, y2 + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.45, bad_color, 2)
                                 else:
-                                    cv2.putText(bgr, display_name, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+                                    cv2.putText(bgr, f"{display_name} {score:.0%}", (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, box_color, 2)
                             else:
-                                cv2.putText(bgr, class_id, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+                                cv2.putText(bgr, class_id, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, box_color, 2)
 
                             # Show NN-space pixel coordinates (for tuning pickup_bbox thresholds)
-                            cv2.putText(bgr, f"nn:({bcx_nn},{bcy_nn})", (x1, y2 + 10), cv2.FONT_HERSHEY_PLAIN, 0.8, (0, 255, 255), 1)
-                            cv2.putText(bgr, f"px:({x1},{y1})-({x2},{y2})", (x1, y2 + 22), cv2.FONT_HERSHEY_PLAIN, 0.8, (0, 255, 255), 1)
+                            cv2.putText(bgr, f"nn:({bcx_nn},{bcy_nn})", (x1, y2 + 10), cv2.FONT_HERSHEY_PLAIN, 0.8, box_color, 1)
+                            cv2.putText(bgr, f"px:({x1},{y1})-({x2},{y2})", (x1, y2 + 22), cv2.FONT_HERSHEY_PLAIN, 0.8, box_color, 1)
                         
                 h, w = bgr.shape[:2]
                 if max(h, w) > cell_size:

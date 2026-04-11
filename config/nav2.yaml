@@ -73,11 +73,11 @@ controller_server:
       az_max: 1.75
       vx_std: 0.2
       vy_std: 0.2
-      wz_std: 0.4
-      vx_max: 0.25
+      wz_std: 0.6                    # was 0.4 — explore more spinning trajectories
+      vx_max: 0.20                   # was 0.25 — slower forward makes spin-first cheaper
       vx_min: -0.175
       vy_max: 0.25
-      wz_max: 0.95
+      wz_max: 1.2                    # was 0.95 — allow faster rotation
       iteration_count: 1
       prune_distance: 1.7
       transform_tolerance: 1.0
@@ -107,12 +107,12 @@ controller_server:
       GoalAngleCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 3.0
+        cost_weight: 5.0             # was 3.0 — stronger incentive to face the goal
         threshold_to_consider: 0.5
       PreferForwardCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 5.0
+        cost_weight: 2.0             # was 5.0 — less penalty for non-forward motion
         threshold_to_consider: 0.5
       CostCritic:
         enabled: true
@@ -141,7 +141,7 @@ controller_server:
       PathAngleCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 2.0
+        cost_weight: 4.0             # was 2.0 — penalise misalignment, prefer spin-to-align
         offset_from_furthest: 4
         threshold_to_consider: 0.5
         max_angle_to_furthest: 1.0
