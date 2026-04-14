@@ -1,165 +1,115 @@
 #!/usr/bin/env python3
-"""Merge two LaserScan topics into a single unified scan.
+"""Merge two LaserScan topics into one by taking the minimum range per bin.
 
-Subscribes to /scan (RPLidar) and /camera_scan (pointcloud_to_laserscan),
-projects both into base_link, and publishes a merged /merged_scan.
+Primary use: combine RPLiDAR (/scan) with depth-derived persistent scans
+(/projected_depth_scan/persistent) so that slam_toolbox sees glass walls
+as solid obstacles and bakes them into the SLAM map permanently.
+
+The LiDAR scan is the timing master.  When a depth scan is available within
+``sync_tolerance_sec`` of the LiDAR stamp, the two are merged bin-by-bin.
+When no depth scan is available the LiDAR scan is forwarded as-is so SLAM
+can always start without waiting for the camera pipeline.
+
+Both scans must share the same ``frame_id`` (default ``base_link``).
+If their angular grids differ the depth scan is resampled onto the LiDAR
+grid via nearest-neighbour lookup.
 """
-import math
-import numpy as np
 
+import math
+
+import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy
-
 from sensor_msgs.msg import LaserScan
-import tf2_ros
 
 
 class ScanMerger(Node):
     def __init__(self):
         super().__init__('scan_merger')
 
-        self.declare_parameter('destination_frame', 'base_link')
-        self.declare_parameter('scan_topics', ['/scan', '/camera_scan'])
-        self.declare_parameter('output_topic', '/merged_scan')
-        self.declare_parameter('angle_min', -math.pi)
-        self.declare_parameter('angle_max', math.pi)
-        self.declare_parameter('angle_increment', 0.0058)  # ~0.33° matches RPLidar
-        self.declare_parameter('range_min', 0.1)
-        self.declare_parameter('range_max', 12.0)
-        self.declare_parameter('scan_time', 0.1)
+        self.declare_parameter('scan_topic_primary', '/scan')
+        self.declare_parameter('scan_topic_secondary', '/projected_depth_scan/persistent')
+        self.declare_parameter('merged_topic', '/scan_merged')
+        self.declare_parameter('sync_tolerance_sec', 0.3)
 
-        self.dest_frame = self.get_parameter('destination_frame').value
-        topics = self.get_parameter('scan_topics').value
-        output = self.get_parameter('output_topic').value
-        self.angle_min = self.get_parameter('angle_min').value
-        self.angle_max = self.get_parameter('angle_max').value
-        self.angle_inc = self.get_parameter('angle_increment').value
-        self.range_min = self.get_parameter('range_min').value
-        self.range_max = self.get_parameter('range_max').value
-        self.scan_time = self.get_parameter('scan_time').value
+        primary = self.get_parameter('scan_topic_primary').value
+        secondary = self.get_parameter('scan_topic_secondary').value
+        merged = self.get_parameter('merged_topic').value
 
-        # Number of bins in the merged scan
-        self.num_bins = int(math.ceil((self.angle_max - self.angle_min) / self.angle_inc))
+        self._sync_tol = float(self.get_parameter('sync_tolerance_sec').value)
+        self._last_secondary: LaserScan | None = None
 
-        # Store latest scan from each source
-        self.latest_scans = {}
-
-        # TF
-        self.tf_buffer = tf2_ros.Buffer()
-        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
-
-        # Subscribe to all input topics
-        qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
-        for topic in topics:
-            self.latest_scans[topic] = None
-            self.create_subscription(
-                LaserScan, topic,
-                lambda msg, t=topic: self._scan_cb(t, msg),
-                qos
-            )
-            self.get_logger().info(f'Subscribed to {topic}')
-
-        # Publisher
-        self.pub = self.create_publisher(LaserScan, output, 10)
-
-        # Merge timer — runs at output rate
-        period = max(self.scan_time, 0.05)
-        self.create_timer(period, self._merge_and_publish)
+        self.create_subscription(LaserScan, primary, self._primary_cb, 10)
+        self.create_subscription(LaserScan, secondary, self._secondary_cb, 10)
+        self._pub = self.create_publisher(LaserScan, merged, 10)
 
         self.get_logger().info(
-            f'ScanMerger: merging {topics} → {output} in frame "{self.dest_frame}"'
+            f'ScanMerger: {primary} + {secondary} -> {merged} '
+            f'(sync_tol={self._sync_tol:.2f}s)'
         )
 
-    def _scan_cb(self, topic, msg):
-        self.latest_scans[topic] = msg
+    def _secondary_cb(self, msg: LaserScan):
+        self._last_secondary = msg
 
-    def _merge_and_publish(self):
-        # Collect all available scans
-        scans = [s for s in self.latest_scans.values() if s is not None]
-        if not scans:
+    def _stamp_sec(self, msg: LaserScan) -> float:
+        return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def _primary_cb(self, msg: LaserScan):
+        sec = self._last_secondary
+        if sec is None or abs(self._stamp_sec(msg) - self._stamp_sec(sec)) > self._sync_tol:
+            self._pub.publish(msg)
             return
 
-        # Initialize output ranges to infinity (no obstacle)
-        merged_ranges = np.full(self.num_bins, float('inf'))
+        n_pri = len(msg.ranges)
+        pri = np.array(msg.ranges, dtype=np.float32)
 
-        for scan in scans:
-            try:
-                # Get transform from scan frame to destination frame
-                tf = self.tf_buffer.lookup_transform(
-                    self.dest_frame, scan.header.frame_id,
-                    rclpy.time.Time(), timeout=rclpy.duration.Duration(seconds=0.1)
-                )
-            except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
-                    tf2_ros.ExtrapolationException) as e:
-                self.get_logger().debug(f'TF lookup failed for {scan.header.frame_id}: {e}')
-                continue
+        if (
+            len(sec.ranges) == n_pri
+            and abs(sec.angle_min - msg.angle_min) < 1e-4
+            and abs(sec.angle_increment - msg.angle_increment) < 1e-4
+        ):
+            sec_ranges = np.array(sec.ranges, dtype=np.float32)
+        else:
+            sec_ranges = self._resample(sec, msg.angle_min, msg.angle_increment, n_pri)
 
-            # Extract translation and yaw from transform
-            tx = tf.transform.translation.x
-            ty = tf.transform.translation.y
-            q = tf.transform.rotation
-            # Yaw from quaternion
-            siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
-            cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-            yaw = math.atan2(siny_cosp, cosy_cosp)
+        merged = np.minimum(pri, sec_ranges)
 
-            # Project each ray into the destination frame
-            for i, r in enumerate(scan.ranges):
-                if r < scan.range_min or r > scan.range_max or math.isinf(r) or math.isnan(r):
-                    continue
-
-                # Angle of this ray in the scan's frame
-                angle_scan = scan.angle_min + i * scan.angle_increment
-
-                # Point in scan frame
-                px = r * math.cos(angle_scan)
-                py = r * math.sin(angle_scan)
-
-                # Transform to destination frame
-                dx = px * math.cos(yaw) - py * math.sin(yaw) + tx
-                dy = px * math.sin(yaw) + py * math.cos(yaw) + ty
-
-                # Compute angle and range in destination frame
-                angle_dest = math.atan2(dy, dx)
-                range_dest = math.sqrt(dx * dx + dy * dy)
-
-                if range_dest < self.range_min or range_dest > self.range_max:
-                    continue
-
-                # Map to bin index
-                bin_idx = int((angle_dest - self.angle_min) / self.angle_inc)
-                if 0 <= bin_idx < self.num_bins:
-                    # Keep the closest reading
-                    if range_dest < merged_ranges[bin_idx]:
-                        merged_ranges[bin_idx] = range_dest
-
-        # Build output message
         out = LaserScan()
-        out.header.stamp = self.get_clock().now().to_msg()
-        out.header.frame_id = self.dest_frame
-        out.angle_min = self.angle_min
-        out.angle_max = self.angle_max
-        out.angle_increment = self.angle_inc
-        out.time_increment = 0.0
-        out.scan_time = self.scan_time
-        out.range_min = self.range_min
-        out.range_max = self.range_max
-        out.ranges = merged_ranges.tolist()
+        out.header = msg.header
+        out.angle_min = msg.angle_min
+        out.angle_max = msg.angle_max
+        out.angle_increment = msg.angle_increment
+        out.time_increment = msg.time_increment
+        out.scan_time = msg.scan_time
+        out.range_min = msg.range_min
+        out.range_max = msg.range_max
+        out.ranges = merged.tolist()
+        self._pub.publish(out)
 
-        self.pub.publish(out)
+    @staticmethod
+    def _resample(src: LaserScan, dst_angle_min: float,
+                  dst_angle_inc: float, dst_n: int) -> np.ndarray:
+        """Resample ``src`` scan onto a different angular grid."""
+        src_ranges = np.array(src.ranges, dtype=np.float32)
+        out = np.full(dst_n, float('inf'), dtype=np.float32)
+
+        for i in range(dst_n):
+            angle = dst_angle_min + i * dst_angle_inc
+            j = round((angle - src.angle_min) / src.angle_increment)
+            if 0 <= j < len(src_ranges):
+                out[i] = src_ranges[j]
+        return out
 
 
 def main(args=None):
-    pass
-    # rclpy.init(args=args)
-    # node = ScanMerger()
-    # try:
-    #     rclpy.spin(node)
-    # except KeyboardInterrupt:
-    #     pass
-    # node.destroy_node()
-    # rclpy.shutdown()
+    rclpy.init(args=args)
+    node = ScanMerger()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    node.destroy_node()
+    rclpy.shutdown()
 
 
 if __name__ == '__main__':

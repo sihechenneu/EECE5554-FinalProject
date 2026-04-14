@@ -19,7 +19,7 @@ from std_msgs.msg import Bool
 from sensor_msgs.msg import BatteryState
 from vision_msgs.msg import Detection3DArray
 from geometry_msgs.msg import PoseStamped, Point, PointStamped, Twist, TwistStamped
-from nav_msgs.msg import OccupancyGrid, Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from nav2_msgs.action import NavigateToPose, Spin
 from nav2_msgs.msg import SpeedLimit
 from irobot_create_msgs.action import Dock, Undock
@@ -88,13 +88,39 @@ class MissionStateMachine(Node):
         # Pickup zone: bbox center must be in this region of the NN input
         # frame (320x320) to trigger pickup.  Lower-right = arm's reach zone.
         self.declare_parameter('pickup_bbox_x_min', 230.0)  # right side of 320-wide frame (~84%)
-        self.declare_parameter('pickup_bbox_y_min', 285.0)  # lower part of 320-tall frame (~89%)
+        self.declare_parameter('pickup_bbox_y_min', 270.0)  # lower part of 320-tall frame (~89%)
         self.declare_parameter('max_object_size', 0.15)     # max 3D bbox dimension (m) — PincherX 100 gripper limit
         # PickUp: fixed grasp target in arm base frame (matches standalone_pickup defaults).
         self.declare_parameter('pickup_target_frame', 'px100/base_link')
         self.declare_parameter('pickup_target_x', 0.18)
         self.declare_parameter('pickup_target_y', 0.07)
         self.declare_parameter('pickup_target_z', -0.11)
+        self.declare_parameter('pickup_goal_response_timeout_sec', 8.0)
+        self.declare_parameter('pickup_result_timeout_sec', 120.0)
+        # Patrol / approach snaps: Nav2 global costmap includes depth (e.g. glass); SLAM /map does not.
+        self.declare_parameter('patrol_use_nav2_costmap', True)
+        self.declare_parameter('patrol_costmap_topic', '/global_costmap/costmap')
+        self.declare_parameter('patrol_max_cost', 25)
+        self.declare_parameter('patrol_erosion_iterations', 5)
+        self.declare_parameter('nav_goal_snap_use_nav2_costmap', True)
+        self.declare_parameter('nav_goal_snap_max_cost', 25)
+        # Cancel NavigateToPose when the published global plan leaves the Nav2 global costmap grid.
+        self.declare_parameter('cancel_nav_if_plan_leaves_costmap', True)
+        self.declare_parameter('global_plan_topic', '/plan')
+        self.declare_parameter('bad_plan_cancel_cooldown_sec', 1.0)
+        self.declare_parameter('global_plan_check_max_poses', 200)
+        # If the first segment of /plan goes into the rear half-plane (diff-drive "backward"),
+        # cancel nav, Spin to face that segment, then resend the same NavigateToPose goal.
+        # Default off: easy to spin forever if /plan keeps updating or goals are reissued with
+        # jitter; use coarse goal signature + grace period when enabling.
+        self.declare_parameter('spin_if_plan_goes_backward', False)
+        self.declare_parameter('backward_path_lookahead_m', 0.35)
+        self.declare_parameter('backward_path_dot_max', 0.0)
+        self.declare_parameter('backward_path_spin_cooldown_sec', 3.0)
+        self.declare_parameter('backward_path_max_spins', 2)
+        self.declare_parameter('backward_path_grace_after_spin_sec', 8.0)
+        # Throttled INFO on /plan: forward dot, costmap leave, spin flags (0 = off).
+        self.declare_parameter('mission_plan_diag_period_sec', 2.0)
 
         # Filter
         self.filter = DetectionFilter(time_window=2.0, required_hits=8, max_variance=0.05)
@@ -110,8 +136,36 @@ class MissionStateMachine(Node):
         self.create_subscription(Detection3DArray, '/oakd/nn/spatial_detections', self.yolo_cb, 10, callback_group=self.cb_group)
         self.create_subscription(BatteryState, '/battery_state', self.battery_cb, 10, callback_group=self.cb_group)
         self.create_subscription(OccupancyGrid, '/map', self.map_cb, 10, callback_group=self.cb_group)
+        self._nav_costmap_msg = None
+        self.create_subscription(
+            OccupancyGrid,
+            self.get_parameter('patrol_costmap_topic').value,
+            self._nav_costmap_cb,
+            10,
+            callback_group=self.cb_group,
+        )
         self.create_subscription(Odometry, '/odom', self.odom_cb, 10, callback_group=self.cb_group)
-        
+        self._last_bad_plan_cancel_time = 0.0
+        self._last_backward_path_spin_time = 0.0
+        self._nav_spin_retry_count = 0
+        self._nav_replan_context = None  # (NavigateToPose.Goal, MainState, MainState)
+        self._nav_canceled_for_backward_spin = False
+        self._pending_backward_spin_yaw = 0.0
+        self._replan_spin_pending = False
+        self._last_nav_goal_sig_for_spin = None
+        self._backward_spin_grace_until = 0.0
+        self._last_nav_plan_diag_time = 0.0
+        self._pickup_goal_sent_at = 0.0
+        self._pickup_goal_accepted_at = 0.0
+        self._pickup_result_pending = False
+        self.create_subscription(
+            Path,
+            self.get_parameter('global_plan_topic').value,
+            self._global_plan_cb,
+            10,
+            callback_group=self.cb_group,
+        )
+
         # Publishers
         self.explore_pub = self.create_publisher(Bool, '/explore/resume', 1)
         self.speed_limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 1)
@@ -143,6 +197,8 @@ class MissionStateMachine(Node):
         self.last_pose = None
         self.last_move_time = time.time()
         self._nav_reject_backoff_until = 0.0  # throttle retries on goal rejection
+        self._servo_fail_count = 0  # consecutive VISUAL_SERVO timeouts without progress
+        self._servo_fail_limit = 3  # after this many, give up on target
 
         # Timer loop for state machine management
         self.timer = self.create_timer(1.0, self.state_machine_loop)
@@ -191,6 +247,7 @@ class MissionStateMachine(Node):
             
             if best_det is not None:
                 self._last_servo_time = time.time()
+                self._servo_fail_count = 0
                 cx = best_det.bbox.center.position.x
                 cy = best_det.bbox.center.position.y
                 target_x = self.get_parameter('pickup_bbox_x_min').value + 10.0
@@ -280,6 +337,7 @@ class MissionStateMachine(Node):
                             f'switching to NAV_APPROACH'
                         )
                         self.target_position = stable_pos
+                        self._servo_fail_count = 0
                         self.transition_to(MainState.NAV_APPROACH)
                         break
                         
@@ -305,7 +363,235 @@ class MissionStateMachine(Node):
             
     def map_cb(self, msg):
         self.map_data = msg
-        
+
+    def _nav_costmap_cb(self, msg):
+        self._nav_costmap_msg = msg
+
+    def _world_xy_to_costmap_cell(self, occ, wx, wy):
+        """Map world coordinates to global costmap cell indices (matches nav2_costmap_2d::Costmap2D::worldToMap)."""
+        info = occ.info
+        res = info.resolution
+        if res <= 0.0:
+            return None
+        ox = info.origin.position.x
+        oy = info.origin.position.y
+        mx = int((wx - ox) / res)
+        my = int((wy - oy) / res)
+        return mx, my
+
+    def _path_leaves_nav_costmap(self, path_msg, occ):
+        """True if any sampled pose maps outside the global costmap grid."""
+        if not path_msg.poses:
+            return False
+        poses = path_msg.poses
+        n = len(poses)
+        max_check = int(self.get_parameter('global_plan_check_max_poses').value)
+        if max_check <= 0:
+            max_check = 200
+        step = max(1, (n + max_check - 1) // max_check)
+        indices = list(range(0, n, step))
+        if indices[-1] != n - 1:
+            indices.append(n - 1)
+
+        src_frame = path_msg.header.frame_id
+        dst_frame = occ.header.frame_id
+        stamp = path_msg.header.stamp
+
+        for i in indices:
+            pose = poses[i]
+            x = pose.pose.position.x
+            y = pose.pose.position.y
+            ph = pose.header.frame_id
+            frame = ph if ph else src_frame
+            if frame != dst_frame:
+                pt = PointStamped()
+                pt.header.frame_id = frame
+                pt.header.stamp = stamp if stamp.sec or stamp.nanosec else self.get_clock().now().to_msg()
+                pt.point.x = float(x)
+                pt.point.y = float(y)
+                pt.point.z = float(pose.pose.position.z)
+                try:
+                    tf = self.tf_buffer.lookup_transform(
+                        dst_frame, frame, rclpy.time.Time(), Duration(seconds=0.0)
+                    )
+                    pt = do_transform_point(pt, tf)
+                    x, y = pt.point.x, pt.point.y
+                except Exception:
+                    return False
+
+            cell = self._world_xy_to_costmap_cell(occ, x, y)
+            if cell is None:
+                return False
+            mx, my = cell
+            if mx < 0 or my < 0 or mx >= occ.info.width or my >= occ.info.height:
+                return True
+        return False
+
+    @staticmethod
+    def _yaw_from_quat(q):
+        return math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y),
+            1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+        )
+
+    @staticmethod
+    def _wrap_angle_pi(a):
+        while a > math.pi:
+            a -= 2.0 * math.pi
+        while a < -math.pi:
+            a += 2.0 * math.pi
+        return a
+
+    @staticmethod
+    def _nav_goal_pose_signature(goal_msg):
+        """Coarse map pose so per-tick NAV_APPROACH snap jitter does not reset spin limits."""
+        p = goal_msg.pose.pose.position
+        return (round(float(p.x), 1), round(float(p.y), 1))
+
+    def _path_pose_xy_in_map(self, pose, path_header):
+        """Return pose x,y in map frame."""
+        src_frame = pose.header.frame_id if pose.header.frame_id else path_header.frame_id
+        x = float(pose.pose.position.x)
+        y = float(pose.pose.position.y)
+        if src_frame == 'map':
+            return x, y
+        pt = PointStamped()
+        pt.header.frame_id = src_frame
+        st = path_header.stamp
+        pt.header.stamp = st if st.sec or st.nanosec else self.get_clock().now().to_msg()
+        pt.point.x = x
+        pt.point.y = y
+        pt.point.z = float(pose.pose.position.z)
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                'map', src_frame, rclpy.time.Time(), Duration(seconds=0.0)
+            )
+            pt = do_transform_point(pt, tf)
+            return pt.point.x, pt.point.y
+        except Exception:
+            return None
+
+    def _plan_lookahead_metrics(self, path_msg):
+        """(forward_dot, spin_delta_or_None, dist_to_lookahead_m_or_None). (None,None,None) if unavailable."""
+        if len(path_msg.poses) < 1:
+            return (None, None, None)
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                'map', 'base_link', rclpy.time.Time(), Duration(seconds=0.0)
+            )
+        except Exception:
+            return (None, None, None)
+        rx = tf.transform.translation.x
+        ry = tf.transform.translation.y
+        ryaw = self._yaw_from_quat(tf.transform.rotation)
+
+        lookahead = float(self.get_parameter('backward_path_lookahead_m').value)
+        tx, ty = None, None
+        last_xy = None
+        for ps in path_msg.poses:
+            xy = self._path_pose_xy_in_map(ps, path_msg.header)
+            if xy is None:
+                return (None, None, None)
+            px, py = xy
+            last_xy = (px, py)
+            if math.hypot(px - rx, py - ry) >= lookahead:
+                tx, ty = px, py
+                break
+        if tx is None and last_xy is not None:
+            tx, ty = last_xy
+
+        vx = tx - rx
+        vy = ty - ry
+        dist = math.hypot(vx, vy)
+        if dist < 0.05:
+            return (None, None, None)
+        vx /= dist
+        vy /= dist
+        fx = math.cos(ryaw)
+        fy = math.sin(ryaw)
+        dot = vx * fx + vy * fy
+        dot_max = float(self.get_parameter('backward_path_dot_max').value)
+        if dot >= dot_max:
+            return (dot, None, dist)
+
+        path_bearing = math.atan2(vy, vx)
+        delta = self._wrap_angle_pi(path_bearing - ryaw)
+        return (dot, delta, dist)
+
+    def _backward_path_spin_delta(self, path_msg):
+        """If initial /plan segment lies in rear half-plane, return wrapped spin yaw (rad); else None."""
+        _dot, delta, _dist = self._plan_lookahead_metrics(path_msg)
+        return delta
+
+    def _global_plan_cb(self, msg):
+        occ = self._nav_costmap_msg
+        diag_period = float(self.get_parameter('mission_plan_diag_period_sec').value)
+        if diag_period > 0.0 and msg.poses:
+            now = time.time()
+            if now - self._last_nav_plan_diag_time >= diag_period:
+                self._last_nav_plan_diag_time = now
+                dot, dlt, dst = self._plan_lookahead_metrics(msg)
+                leaves = None
+                if occ is not None and self._nav_goal_handle is not None:
+                    leaves = self._path_leaves_nav_costmap(msg, occ)
+                dot_s = f'{dot:.3f}' if dot is not None else 'n/a'
+                dst_s = f'{dst:.2f}' if dst is not None else 'n/a'
+                dlt_s = f'{dlt:.3f}' if dlt is not None else 'n/a'
+                self.get_logger().info(
+                    f'[nav_plan] mission_nav_active={self._nav_goal_handle is not None} '
+                    f'state={self.state.name} action_in_progress={self.action_in_progress} '
+                    f'poses={len(msg.poses)} lookahead_dot={dot_s} dist_m={dst_s} '
+                    f'spin_delta_rad={dlt_s} plan_leaves_costmap={leaves} '
+                    f'spin_retries={self._nav_spin_retry_count} '
+                    f'in_backward_grace={now < self._backward_spin_grace_until}'
+                )
+
+        if self._nav_goal_handle is None or not msg.poses:
+            return
+
+        if self.get_parameter('cancel_nav_if_plan_leaves_costmap').value:
+            if occ is not None and self._path_leaves_nav_costmap(msg, occ):
+                now = time.time()
+                cooldown = float(self.get_parameter('bad_plan_cancel_cooldown_sec').value)
+                if now - self._last_bad_plan_cancel_time >= cooldown:
+                    self._last_bad_plan_cancel_time = now
+                    self.get_logger().warn(
+                        'Global plan leaves Nav2 global costmap grid — canceling NavigateToPose goal.'
+                    )
+                    self._nav_goal_handle.cancel_goal_async()
+                    self._nav_goal_handle = None
+                    self.action_in_progress = False
+                return
+
+        if not self.get_parameter('spin_if_plan_goes_backward').value:
+            return
+        if self._nav_replan_context is None:
+            return
+        now = time.time()
+        if now < self._backward_spin_grace_until:
+            return
+        max_spins = max(1, int(self.get_parameter('backward_path_max_spins').value))
+        if self._nav_spin_retry_count >= max_spins:
+            return
+        if now - self._last_backward_path_spin_time < float(
+                self.get_parameter('backward_path_spin_cooldown_sec').value):
+            return
+
+        delta = self._backward_path_spin_delta(msg)
+        if delta is None:
+            return
+
+        self._nav_spin_retry_count += 1
+        self._last_backward_path_spin_time = now
+        self._nav_canceled_for_backward_spin = True
+        self._pending_backward_spin_yaw = delta
+        self.get_logger().warn(
+            f'Global plan initial segment is backward (dot vs heading) — canceling nav, '
+            f'Spin {delta:.2f} rad, then replan.'
+        )
+        self._nav_goal_handle.cancel_goal_async()
+        self._nav_goal_handle = None
+
     def odom_cb(self, msg):
         current_pose = (msg.pose.pose.position.x, msg.pose.pose.position.y)
         if self.last_pose is None:
@@ -319,51 +605,69 @@ class MissionStateMachine(Node):
             self.last_move_time = time.time()
             
     def transition_to(self, new_state):
-        self.get_logger().info(f"Transitioning: {self.state.name} -> {new_state.name}")
+        old_state = self.state
+        self.get_logger().info(f"Transitioning: {old_state.name} -> {new_state.name}")
 
         # Clear speed limit when leaving NAV_APPROACH
-        if self.state == MainState.NAV_APPROACH and new_state != MainState.NAV_APPROACH:
+        if old_state == MainState.NAV_APPROACH and new_state != MainState.NAV_APPROACH:
             limit = SpeedLimit()
             limit.speed_limit = 0.0  # 0 = no limit
             limit.percentage = True
             self.speed_limit_pub.publish(limit)
 
+        # Cancel mission nav goal before tearing state (uses old_state for logs).
+        self._nav_canceled_for_backward_spin = False
+        if self._nav_goal_handle is not None:
+             self.get_logger().info(
+                 f'Canceling NavigateToPose (state transition {old_state.name} -> {new_state.name}).'
+             )
+             self._nav_goal_handle.cancel_goal_async()
+             self._nav_goal_handle = None
+
         self.state = new_state
         self.action_in_progress = False
         if new_state != MainState.NAV_APPROACH:
             self._nav_approach_abort_count = 0
+        if new_state != MainState.PICK_UP:
+            self._pickup_goal_sent_at = 0.0
+            self._pickup_goal_accepted_at = 0.0
+            self._pickup_result_pending = False
         
         # Initialize servo timeout to now so the watchdog immediately starts monitoring
         if new_state == MainState.VISUAL_SERVO:
             self._last_servo_time = time.time()
-        
-        # Prevent action overlaps / state tearing by enforcing cleanup
-        if self._nav_goal_handle is not None:
-             self._nav_goal_handle.cancel_goal_async()
-             self._nav_goal_handle = None
 
         if new_state not in (MainState.EXPLORE, MainState.UNDOCK, MainState.CHARGING):
             # Tell m-explore to pause permanently
             msg = Bool()
             msg.data = False
             self.explore_pub.publish(msg)
+
+    def _begin_post_undock_180_spin(self, log_prefix: str) -> bool:
+        """Queue Nav2 Spin by π rad so the robot faces away from the dock. Returns True if sent."""
+        if not self.spin_client.server_is_ready():
+            return False
+        self.get_logger().info(
+            f'{log_prefix}: Nav2 Spin 180° '
+            '(aborts if rotated footprint hits local costmap).'
+        )
+        self.action_in_progress = True
+        goal = Spin.Goal()
+        goal.target_yaw = math.pi
+        future = self.spin_client.send_goal_async(goal)
+        future.add_done_callback(self._spin_goal_response_callback)
+        return True
             
     def state_machine_loop(self):
         if self.state == MainState.UNDOCK:
             if not self.action_in_progress:
-                # If dock_status says already undocked, do a 180° spin (the auto-undock
-                # only backs off the contacts without turning around) then go to EXPLORE.
+                # If dock_status says already undocked (e.g. placed manually), spin 180°
+                # to face outward. This does NOT apply after a normal Create3 Undock action
+                # (which already rotates 180° in firmware).
                 if self.is_docked is False:
-                    self.get_logger().info('Already undocked (dock_status). Spinning 180° to face away from dock...')
-                    self.action_in_progress = True
-                    if not self.spin_client.server_is_ready():
+                    if not self._begin_post_undock_180_spin('Already undocked (dock_status)'):
                         self.get_logger().warn('Spin server not ready — retrying next tick.')
                         self.action_in_progress = False
-                        return
-                    goal = Spin.Goal()
-                    goal.target_yaw = math.pi  # 180° turn
-                    future = self.spin_client.send_goal_async(goal)
-                    future.add_done_callback(self._spin_goal_response_callback)
                     return
                 if self.is_docked is None:
                     self.get_logger().warn('Waiting for /dock_status to determine dock state...')
@@ -401,38 +705,26 @@ class MissionStateMachine(Node):
         elif self.state == MainState.PATROL:
             if time.time() < self._nav_reject_backoff_until:
                 return
-            if not self.action_in_progress and self.map_data is not None:
-                width = self.map_data.info.width
-                height = self.map_data.info.height
-                origin_x = self.map_data.info.origin.position.x
-                origin_y = self.map_data.info.origin.position.y
-                res = self.map_data.info.resolution
-                grid = np.array(self.map_data.data, dtype=np.int8).reshape(height, width)
-
-                # Only pick cells where the cell AND all 8 neighbours are free (==0).
-                # This avoids sending goals into walls or unknown space near frontiers.
-                free_mask = (grid == 0)
-                # Erode: a cell is safe only if every neighbour is also free
-                from scipy.ndimage import binary_erosion
-                safe_mask = binary_erosion(free_mask, iterations=3)  # ~3 cells = 0.18 m clearance
-                safe_indices = np.flatnonzero(safe_mask)
-
-                if len(safe_indices) == 0:
-                    self.get_logger().warn("No safe patrol cells found — waiting for map.")
+            if not self.action_in_progress:
+                sample = self._patrol_sample_goal_xy()
+                if sample is None:
                     return
+                gx, gy = sample
 
-                target_idx = int(random.choice(safe_indices))
-                gx = (target_idx % width) * res + origin_x
-                gy = (target_idx // width) * res + origin_y
-                
                 self.action_in_progress = True
                 goal_msg = NavigateToPose.Goal()
                 goal_msg.pose.header.frame_id = 'map'
                 goal_msg.pose.pose.position.x = float(gx)
                 goal_msg.pose.pose.position.y = float(gy)
                 goal_msg.pose.pose.orientation.w = 1.0
-                
-                self.get_logger().info(f"[PATROL] Sending random navigation goal to ({gx:.2f}, {gy:.2f})...")
+
+                _src = (
+                    'Nav2 global costmap'
+                    if self.get_parameter('patrol_use_nav2_costmap').value
+                    and self._nav_costmap_msg is not None
+                    else 'SLAM /map'
+                )
+                self.get_logger().info(f'[PATROL] goal ({gx:.2f}, {gy:.2f}) from {_src}')
                 if not self.nav_client.server_is_ready():
                     self.get_logger().warn("Nav2 server not ready — retrying next tick.")
                     self.action_in_progress = False
@@ -502,7 +794,7 @@ class MissionStateMachine(Node):
                 offset = 0.10
                 gx = tx + offset * math.sin(yaw)
                 gy = ty - offset * math.cos(yaw)
-                snapped = self._snap_goal_to_safe_map_cell(gx, gy)
+                snapped = self._snap_nav_approach_goal(gx, gy)
                 if snapped is not None:
                     sx, sy = snapped
                     shift = math.hypot(sx - gx, sy - gy)
@@ -534,14 +826,60 @@ class MissionStateMachine(Node):
         elif self.state == MainState.VISUAL_SERVO:
             timeout = getattr(self, '_last_servo_time', 0)
             if timeout > 0 and time.time() - timeout > 4.0:
-                self.get_logger().warn("Lost sight of object for 4s! Yielding VISUAL_SERVO back to NAV_APPROACH.")
                 stop_msg = TwistStamped()
                 stop_msg.header.stamp = self.get_clock().now().to_msg()
                 stop_msg.header.frame_id = 'base_link'
                 self.cmd_vel_pub.publish(stop_msg)
-                self.transition_to(MainState.NAV_APPROACH)
+
+                self._servo_fail_count += 1
+                if self._servo_fail_count >= self._servo_fail_limit:
+                    now = time.time()
+                    recent = [d for d in self.filter.detections
+                              if now - d[0] <= self.filter.time_window]
+                    if recent:
+                        self.get_logger().info(
+                            f'Visual servo failed {self._servo_fail_count} times but '
+                            f'{len(recent)} recent detection(s) — attempting PICK_UP anyway.'
+                        )
+                        self._servo_fail_count = 0
+                        self.transition_to(MainState.PICK_UP)
+                    else:
+                        self.get_logger().warn(
+                            f'Lost sight of object {self._servo_fail_count} consecutive times '
+                            'with no recent detections — giving up, returning to EXPLORE.'
+                        )
+                        self.target_position = None
+                        self.filter.detections.clear()
+                        self._servo_fail_count = 0
+                        self.transition_to(MainState.EXPLORE)
+                else:
+                    self.get_logger().warn(
+                        f'Lost sight of object for 4s (attempt {self._servo_fail_count}/'
+                        f'{self._servo_fail_limit})! Yielding VISUAL_SERVO back to NAV_APPROACH.'
+                    )
+                    self.transition_to(MainState.NAV_APPROACH)
                 
         elif self.state == MainState.PICK_UP:
+            if self.action_in_progress:
+                now = time.time()
+                resp_timeout = float(self.get_parameter('pickup_goal_response_timeout_sec').value)
+                res_timeout = float(self.get_parameter('pickup_result_timeout_sec').value)
+                if self._pickup_goal_sent_at > 0.0 and self._pickup_goal_accepted_at <= 0.0:
+                    if now - self._pickup_goal_sent_at > resp_timeout:
+                        self.get_logger().error(
+                            f'PickUp action response timed out after {resp_timeout:.1f}s; '
+                            'resetting to EXPLORE.'
+                        )
+                        self.transition_to(MainState.EXPLORE)
+                        return
+                elif self._pickup_goal_accepted_at > 0.0 and self._pickup_result_pending:
+                    if now - self._pickup_goal_accepted_at > res_timeout:
+                        self.get_logger().error(
+                            f'PickUp action result timed out after {res_timeout:.1f}s; '
+                            'resetting to EXPLORE.'
+                        )
+                        self.transition_to(MainState.EXPLORE)
+                        return
             if not self.action_in_progress and self.target_position is not None:
                 self.action_in_progress = True
                 goal_msg = PickUp.Goal()
@@ -620,7 +958,62 @@ class MissionStateMachine(Node):
             self.get_logger().error(f'Dock goal failed with status {status}.')
             self.action_in_progress = False
 
+    def _start_replan_spin(self, target_yaw_rad):
+        if not self.spin_client.server_is_ready():
+            self.get_logger().warn(
+                'Spin server not ready — cannot realign after backward plan.'
+            )
+            self.action_in_progress = False
+            return
+        goal = Spin.Goal()
+        goal.target_yaw = float(target_yaw_rad)
+        goal.time_allowance.sec = 0
+        goal.time_allowance.nanosec = 0
+        self._replan_spin_pending = True
+        future = self.spin_client.send_goal_async(goal)
+        future.add_done_callback(self._spin_goal_response_callback)
+
+    def _finish_replan_spin_failed(self):
+        self.action_in_progress = False
+
+    def _spin_replan_result_callback(self, future):
+        from action_msgs.msg import GoalStatus
+        status = future.result().status
+        if status != GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().warn(
+                'Backward-path realignment spin failed or aborted '
+                '(collision, timeout). Clearing nav action; retry next tick.'
+            )
+            self._finish_replan_spin_failed()
+            return
+        self.get_logger().info('Backward-path spin done — resending NavigateToPose.')
+        ctx = self._nav_replan_context
+        if ctx is None or not self.action_in_progress:
+            self._finish_replan_spin_failed()
+            return
+        goal_msg, next_ok, next_fail = ctx
+        grace = float(self.get_parameter('backward_path_grace_after_spin_sec').value)
+        if grace > 0.0:
+            self._backward_spin_grace_until = time.time() + grace
+        self._send_nav_goal(goal_msg, next_ok, next_fail)
+
     def _spin_goal_response_callback(self, future):
+        if self._replan_spin_pending:
+            self._replan_spin_pending = False
+            try:
+                goal_handle = future.result()
+            except Exception as e:
+                self.get_logger().warn(f'Replan spin goal failed: {e}')
+                self._finish_replan_spin_failed()
+                return
+            if not goal_handle.accepted:
+                self.get_logger().warn('Replan spin rejected.')
+                self._finish_replan_spin_failed()
+                return
+            result_future = goal_handle.get_result_async()
+            result_future.add_done_callback(self._spin_replan_result_callback)
+            return
+
         try:
             goal_handle = future.result()
         except Exception as e:
@@ -637,9 +1030,14 @@ class MissionStateMachine(Node):
     def _spin_result_callback(self, future):
         from action_msgs.msg import GoalStatus
         if future.result().status == GoalStatus.STATUS_SUCCEEDED:
-            self.get_logger().info('180° spin complete. Starting exploration.')
+            self.get_logger().info('Post-undock spin complete. Starting exploration.')
         else:
-            self.get_logger().warn('180° spin failed. Starting exploration anyway.')
+            self.get_logger().warn(
+                'Post-undock Nav2 spin failed or aborted. Common causes: '
+                '"Collision Ahead" — Spin checks the swept footprint against the '
+                'local costmap each cycle; walls, dock clutter, glass/depth marks, '
+                'or inflation can block a full 180° turn. Continuing to EXPLORE.'
+            )
         self.transition_to(MainState.EXPLORE)
 
     def _undock_goal_response_callback(self, future):
@@ -656,12 +1054,63 @@ class MissionStateMachine(Node):
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(self._undock_result_callback)
 
-    def _undock_result_callback(self, future):
+    @staticmethod
+    def _goal_status_label(status: int) -> str:
         from action_msgs.msg import GoalStatus
-        if future.result().status == GoalStatus.STATUS_SUCCEEDED:
-            self.get_logger().info('Undocking complete. Starting exploration.')
+        return {
+            GoalStatus.STATUS_UNKNOWN: 'UNKNOWN',
+            GoalStatus.STATUS_ACCEPTED: 'ACCEPTED',
+            GoalStatus.STATUS_EXECUTING: 'EXECUTING',
+            GoalStatus.STATUS_CANCELING: 'CANCELING',
+            GoalStatus.STATUS_SUCCEEDED: 'SUCCEEDED',
+            GoalStatus.STATUS_CANCELED: 'CANCELED',
+            GoalStatus.STATUS_ABORTED: 'ABORTED',
+        }.get(int(status), f'code={int(status)}')
+
+    def _undock_result_callback(self, future):
+        """Handle Undock action result.
+
+        TurtleBot / Create dock servers often return STATUS_ABORTED even when the robot has
+        physically left the dock; rely on ``Undock.Result.is_docked == false`` for that case.
+        """
+        from action_msgs.msg import GoalStatus
+        try:
+            resp = future.result()
+        except Exception as e:
+            self.get_logger().error(f'Undock get_result future failed: {e}')
+            self.transition_to(MainState.EXPLORE)
+            return
+        st = int(resp.status)
+        still = bool(resp.result.is_docked)
+        self.get_logger().info(
+            f'Undock GetResult: action_status={st} ({self._goal_status_label(st)}) '
+            f'result.is_docked={still}'
+        )
+        terminal = st in (
+            GoalStatus.STATUS_SUCCEEDED,
+            GoalStatus.STATUS_ABORTED,
+            GoalStatus.STATUS_CANCELED,
+        )
+        physically_undocked = terminal and (not still)
+        if physically_undocked:
+            label = (
+                'Undocking complete'
+                if st == GoalStatus.STATUS_SUCCEEDED
+                else f'Physical undock (action {self._goal_status_label(st)})'
+            )
+            self.get_logger().info(
+                f'{label} — Create3 undock already rotates 180°; '
+                'proceeding directly to EXPLORE.'
+            )
+        elif still:
+            self.get_logger().warn(
+                'Undock finished with result.is_docked=True — not turning in place; '
+                'check dock driver / contacts.'
+            )
         else:
-            self.get_logger().warn('Undocking failed. Starting exploration anyway.')
+            self.get_logger().warn(
+                f'Undock finished with non-terminal status {st}; starting exploration anyway.'
+            )
         self.transition_to(MainState.EXPLORE)
 
     def _tf_map_ready(self):
@@ -675,12 +1124,71 @@ class MissionStateMachine(Node):
         except Exception:
             return False
 
-    def _snap_goal_to_safe_map_cell(self, gx: float, gy: float) -> tuple[float, float] | None:
-        """Project a goal to the nearest safe free map cell."""
-        if self.map_data is None:
+    def _patrol_sample_goal_xy(self) -> tuple[float, float] | None:
+        """Random map pose in low-cost cells (prefer Nav2 global costmap = depth boundaries)."""
+        from scipy.ndimage import binary_erosion
+
+        use_nav = self.get_parameter('patrol_use_nav2_costmap').value
+        max_cost = int(self.get_parameter('patrol_max_cost').value)
+        erosion_it = max(1, int(self.get_parameter('patrol_erosion_iterations').value))
+
+        occ = None
+        if use_nav and self._nav_costmap_msg is not None:
+            occ = self._nav_costmap_msg
+        elif self.map_data is not None:
+            occ = self.map_data
+        else:
+            self.get_logger().warn('PATROL: need /map or Nav2 global costmap.')
             return None
 
-        info = self.map_data.info
+        info = occ.info
+        w, h = int(info.width), int(info.height)
+        res = float(info.resolution)
+        ox, oy = float(info.origin.position.x), float(info.origin.position.y)
+        if w <= 0 or h <= 0 or res <= 0.0:
+            return None
+
+        grid = np.array(occ.data, dtype=np.int8).reshape(h, w)
+        traversable = (grid >= 0) & (grid <= max_cost)
+        if not np.any(traversable):
+            self.get_logger().warn(
+                'PATROL: no traversable cells (try increasing patrol_max_cost).'
+            )
+            return None
+
+        safe = binary_erosion(traversable, iterations=erosion_it)
+        idxs = np.flatnonzero(safe)
+        if len(idxs) == 0:
+            self.get_logger().warn(
+                'PATROL: erosion removed all cells — lower patrol_erosion_iterations '
+                'or raise patrol_max_cost.'
+            )
+            return None
+
+        ti = int(random.choice(idxs))
+        gx = (ti % w) * res + ox + 0.5 * res
+        gy = (ti // w) * res + oy + 0.5 * res
+        return (gx, gy)
+
+    def _snap_nav_approach_goal(self, gx: float, gy: float) -> tuple[float, float] | None:
+        """Nearest safe cell for approach goal: prefer Nav2 costmap (depth), else SLAM /map."""
+        use_nav = self.get_parameter('nav_goal_snap_use_nav2_costmap').value
+        max_nav = int(self.get_parameter('nav_goal_snap_max_cost').value)
+        if use_nav and self._nav_costmap_msg is not None:
+            out = self._nearest_safe_cell_in_occupancy(
+                self._nav_costmap_msg, gx, gy, max_cost=max_nav)
+            if out is not None:
+                return out
+        if self.map_data is not None:
+            return self._nearest_safe_cell_in_occupancy(
+                self.map_data, gx, gy, max_cost=0)
+        return None
+
+    def _nearest_safe_cell_in_occupancy(
+            self, occ_msg, gx: float, gy: float, max_cost: int,
+    ) -> tuple[float, float] | None:
+        """Project (gx,gy) to nearest traversable cell with optional neighbour clearance."""
+        info = occ_msg.info
         width = int(info.width)
         height = int(info.height)
         res = float(info.resolution)
@@ -689,8 +1197,8 @@ class MissionStateMachine(Node):
         if width <= 0 or height <= 0 or res <= 0.0:
             return None
 
-        grid = np.array(self.map_data.data, dtype=np.int16).reshape(height, width)
-        free = (grid == 0)
+        grid = np.array(occ_msg.data, dtype=np.int8).reshape(height, width)
+        free = (grid >= 0) & (grid <= max_cost)
         if not np.any(free):
             return None
 
@@ -754,6 +1262,11 @@ class MissionStateMachine(Node):
         if time.time() < self._nav_reject_backoff_until:
             self.action_in_progress = False
             return
+        sig = self._nav_goal_pose_signature(goal_msg)
+        if sig != self._last_nav_goal_sig_for_spin:
+            self._nav_spin_retry_count = 0
+            self._last_nav_goal_sig_for_spin = sig
+        self._nav_replan_context = (goal_msg, next_state_on_success, next_state_on_fail)
         future = self.nav_client.send_goal_async(goal_msg)
         future.add_done_callback(
             lambda future_obj: self._nav_goal_response_callback(future_obj, next_state_on_success, next_state_on_fail)
@@ -773,6 +1286,14 @@ class MissionStateMachine(Node):
             return
 
         self._nav_goal_handle = goal_handle
+        if self._nav_replan_context is not None:
+            gm, ok_st, fail_st = self._nav_replan_context
+            px = gm.pose.pose.position.x
+            py = gm.pose.pose.position.y
+            self.get_logger().info(
+                f'NavigateToPose accepted map=({px:.2f},{py:.2f}) '
+                f'on_success={ok_st.name} on_fail={fail_st.name}'
+            )
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(
             lambda future_obj: self._nav_goal_result_callback(future_obj, next_state_on_success, next_state_on_fail)
@@ -793,9 +1314,21 @@ class MissionStateMachine(Node):
             self.get_logger().info(f'Nav goal succeeded. Transitioning to {next_state_on_success.name}')
             self.transition_to(next_state_on_success)
         elif status == GoalStatus.STATUS_CANCELED:
-            # Intentional cancellation (e.g. pickup zone reached) —
-            # don't transition; the canceller already set the next state.
-            self.get_logger().info('Nav goal canceled (intentional).')
+            if self._nav_canceled_for_backward_spin:
+                self._nav_canceled_for_backward_spin = False
+                self.get_logger().info(
+                    'Nav goal canceled — executing Spin to face path, then resending goal.'
+                )
+                self._start_replan_spin(self._pending_backward_spin_yaw)
+                return
+            # Could be an intentional cancellation (state transition already happened,
+            # action_in_progress already False) or an external cancel (nav_path_guard).
+            # Reset action_in_progress so the current state can issue a new goal.
+            self.get_logger().info(
+                f'Nav goal canceled (preempt/other). state={self.state.name} '
+                f'action_in_progress={self.action_in_progress}'
+            )
+            self.action_in_progress = False
         else:
             status_name = {
                 GoalStatus.STATUS_ABORTED: 'ABORTED',
@@ -819,21 +1352,37 @@ class MissionStateMachine(Node):
             self.transition_to(next_state_on_fail)
         
     def _send_pickup_goal(self, goal_msg):
+        self._pickup_goal_sent_at = time.time()
+        self._pickup_goal_accepted_at = 0.0
+        self._pickup_result_pending = False
         future = self.pickup_client.send_goal_async(goal_msg)
         future.add_done_callback(self._pickup_goal_response_callback)
 
     def _pickup_goal_response_callback(self, future):
-        goal_handle = future.result()
+        try:
+            goal_handle = future.result()
+        except Exception as e:
+            self.get_logger().error(f'Pickup goal response failed: {e}')
+            self.transition_to(MainState.EXPLORE)
+            return
         if not goal_handle.accepted:
             self.get_logger().info('Pickup goal rejected')
             self.transition_to(MainState.EXPLORE)
             return
 
+        self._pickup_goal_accepted_at = time.time()
+        self._pickup_result_pending = True
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(self._pickup_goal_result_callback)
         
     def _pickup_goal_result_callback(self, future):
-        result = future.result().result
+        self._pickup_result_pending = False
+        try:
+            result = future.result().result
+        except Exception as e:
+            self.get_logger().error(f'Pickup result callback failed: {e}')
+            self.transition_to(MainState.EXPLORE)
+            return
         if result.success:
             self.get_logger().info('Pickup successful! Transitioning to DEPOSIT')
             self.transition_to(MainState.DEPOSIT)
