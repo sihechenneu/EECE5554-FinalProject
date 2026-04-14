@@ -1,0 +1,14 @@
+# Laptop + Nav2: frontiers from global costmap (includes depth / persistent_scan),
+# not SLAM /map alone — avoids targeting goals beyond glass and other depth-only barriers.
+/**:
+  ros__parameters:
+    costmap_topic: /global_costmap/costmap
+    costmap_updates_topic: /global_costmap/costmap_updates
+    # Larger frontiers = fewer tiny goals leaking through glass detection gaps.
+    # explore_lite BFS cannot cross LETHAL cells, but small gaps in depth
+    # detection let it leak through — raising min_frontier_size filters these.
+    min_frontier_size: 1.5
+    # Strongly penalise distance so the explorer prefers nearby frontiers over
+    # distant ones that may be behind incomplete glass barriers.
+    potential_scale: 5.0
+    gain_scale: 1.0

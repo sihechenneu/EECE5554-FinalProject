@@ -90,7 +90,7 @@ class Viz(Node):
         self.declare_parameter('downsample_step',    2)
         self.declare_parameter('min_points_per_bin', 3)
         self.declare_parameter('crop_right_ratio',   0.33)
-        self.declare_parameter('ground_margin',      0.03)
+        self.declare_parameter('ground_margin',      0.05)
 
         self.bridge     = CvBridge()
         self._info      = None
@@ -132,7 +132,7 @@ class Viz(Node):
                     [  2*qx*qz-2*qy*qw,   2*qy*qz+2*qx*qw, 1-2*qx**2-2*qy**2, t.z],
                 ], dtype=np.float32)
                 self._R_exp = now + _TF_TTL
-                self.get_logger().info(f'TF cam→base cached (frame={frame_id})')
+                self.get_logger().debug(f'TF cam→base cached (frame={frame_id})')
             except Exception as e:
                 self.get_logger().warn(f'TF lookup failed: {e}', throttle_duration_sec=3.0)
                 return None
