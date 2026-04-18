@@ -121,13 +121,17 @@ def vpu_detections_to_list(det3d_msg, img_w: int, img_h: int):
             x2 *= img_w
             y2 *= img_h
         else:
-            # VPU publishes in stretched square NN space (e.g. 320x320).
-            # Un-stretch back to the rectangular image.
-            nn_scale = max(img_w, img_h)
-            x1 = (x1 / nn_scale) * img_w
-            x2 = (x2 / nn_scale) * img_w
-            y1 = (y1 / nn_scale) * img_h
-            y2 = (y2 / nn_scale) * img_h
+            # Letterbox correction: VPU publishes in square NN space
+            # (e.g. 320x320). The preview was letterboxed (padded) into
+            # the square.  Subtract the padding to recover image-space
+            # coordinates.
+            nn_size = max(img_w, img_h)
+            pad_x = (nn_size - img_w) / 2.0
+            pad_y = (nn_size - img_h) / 2.0
+            x1 = x1 - pad_x
+            x2 = x2 - pad_x
+            y1 = y1 - pad_y
+            y2 = y2 - pad_y
 
         # Strip debug info from class_id (depth_anything_v2 encodes extra data with '|')
         display_name = class_id.split("|")[0] if class_id else "unknown"

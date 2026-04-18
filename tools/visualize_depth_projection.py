@@ -89,7 +89,7 @@ class Viz(Node):
         self.declare_parameter('range_max',          1.0)
         self.declare_parameter('downsample_step',    2)
         self.declare_parameter('min_points_per_bin', 3)
-        self.declare_parameter('crop_right_ratio',   0.0)
+        self.declare_parameter('crop_right_ratio',   0.25)
         self.declare_parameter('ground_margin',      0.05)
 
         self.bridge     = CvBridge()

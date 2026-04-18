@@ -95,6 +95,7 @@ def generate_launch_description():
     pkg_tb4_diagnostics = get_package_share_directory('turtlebot4_diagnostics')
     pkg_oakd_bringup = get_package_share_directory('oakd_bringup')
     pkg_ground_projection = get_package_share_directory('ground_projection')
+    pkg_spatial_calculator = get_package_share_directory('spatial_calculator')
     pkg_xsarm_control = get_package_share_directory('interbotix_xsarm_control')
 
     _this_dir = os.path.dirname(os.path.realpath(__file__))
@@ -304,6 +305,12 @@ def generate_launch_description():
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
                 PathJoinSubstitution([pkg_ground_projection, 'launch', 'ground_projection.launch.py'])
+            ),
+        ),
+        LogInfo(msg='[pi] Starting spatial_calculator (depth-based 3D reprojection)...'),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                PathJoinSubstitution([pkg_spatial_calculator, 'launch', 'spatial_calculator.launch.py'])
             ),
         ),
         LogInfo(msg='[pi] Starting PincherX 100 arm driver...'),

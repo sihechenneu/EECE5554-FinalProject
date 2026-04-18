@@ -65,6 +65,9 @@ class SpatialCalculatorNode(Node):
 
         out_msg = Detection3DArray()
         out_msg.header = header
+        # 3D points are computed in the depth camera's optical frame
+        if self.camera_info.header.frame_id:
+            out_msg.header.frame_id = self.camera_info.header.frame_id
 
         fx = self.camera_info.k[0]
         fy = self.camera_info.k[4]
@@ -72,7 +75,7 @@ class SpatialCalculatorNode(Node):
         cy = self.camera_info.k[5]
 
         depth_h, depth_w = self.latest_depth.shape
-        nn_scale = max(depth_w, depth_h)
+        nn_size = max(depth_w, depth_h)  # square NN side (320 for 320x240)
 
         for b in boxes:
             is_normalized = b.get('is_normalized', False)
@@ -82,13 +85,17 @@ class SpatialCalculatorNode(Node):
                 y1 = int(b['y1'] * depth_h)
                 y2 = int(b['y2'] * depth_h)
             else:
-                s = b.get('nn_size', nn_scale)
-                if s == 0:
-                    s = 1.0
-                x1 = int((b['x1'] / s) * depth_w)
-                x2 = int((b['x2'] / s) * depth_w)
-                y1 = int((b['y1'] / s) * depth_h)
-                y2 = int((b['y2'] / s) * depth_h)
+                # Letterbox correction: the NN input is square (nn_size x nn_size)
+                # but the depth image is rectangular (depth_w x depth_h).
+                # With i_keep_preview_aspect_ratio: true, the preview is
+                # centered in the NN square with padding. Subtract the
+                # padding to recover depth pixel coordinates.
+                pad_x = (nn_size - depth_w) / 2.0
+                pad_y = (nn_size - depth_h) / 2.0
+                x1 = int(b['x1'] - pad_x)
+                x2 = int(b['x2'] - pad_x)
+                y1 = int(b['y1'] - pad_y)
+                y2 = int(b['y2'] - pad_y)
 
             x1 = max(0, min(depth_w - 1, x1))
             x2 = max(0, min(depth_w - 1, x2))

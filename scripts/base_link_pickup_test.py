@@ -26,6 +26,9 @@ Adjust ``target_*`` so the point is where the object sits in front of the arm.
 If ``px100_arm_controller`` uses ``use_fixed_grasp_z:=true`` (default), IK uses
 your transformed x,y but replaces z with ``pick_grasp_z`` — enough to validate
 reach; set ``use_fixed_grasp_z:=false`` to test full 3D z from ``base_link``.
+
+With ``check_reach`` (default true), the script probes the same IK as the arm
+before ``PickUp``; unreachable goals are skipped with a log (move object closer).
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 import rclpy
 from rclpy.action import ActionClient
@@ -47,6 +51,7 @@ from tf2_geometry_msgs import do_transform_point
 from geometry_msgs.msg import Point, PointStamped
 
 from core_interfaces.action import PickUp
+from core.pickup_arm_config import PITCH_MAX, PITCH_MIN, solve_ik
 
 
 class BaseLinkPickupTest(Node):
@@ -62,6 +67,12 @@ class BaseLinkPickupTest(Node):
         self.declare_parameter('target_z', 0.05)
         self.declare_parameter('wait_tf_sec', 5.0)
         self.declare_parameter('spawn_controller', True)
+        self.declare_parameter('action_server_wait_sec', 60.0)
+        self.declare_parameter('check_reach', True)
+        self.declare_parameter('reach_check_use_fixed_z', True)
+        self.declare_parameter('reach_check_pick_grasp_z', -0.11)
+        self.declare_parameter('reach_check_pitch_max', float(PITCH_MAX))
+        self.declare_parameter('reach_check_pitch_min', float(PITCH_MIN))
 
         self._controller_proc: subprocess.Popen | None = None
 
@@ -75,6 +86,26 @@ class BaseLinkPickupTest(Node):
             f'Will transform base_link point → {goal_frame} and call PickUp.'
         )
 
+    def _bool_param(self, name: str) -> bool:
+        v = self.get_parameter(name).value
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            return v.lower() in ('true', '1', 'yes')
+        return bool(v)
+
+    def _grasp_pose_reachable(self, x: float, y: float, z: float) -> bool:
+        use_fixed = self._bool_param('reach_check_use_fixed_z')
+        az = (
+            float(self.get_parameter('reach_check_pick_grasp_z').value)
+            if use_fixed
+            else float(z)
+        )
+        p_max = float(self.get_parameter('reach_check_pitch_max').value)
+        p_min = float(self.get_parameter('reach_check_pitch_min').value)
+        _, _, ok = solve_ik(float(x), float(y), float(az), pitch_max=p_max, pitch_min=p_min)
+        return ok
+
     def _pickup_server_already_up(self) -> bool:
         for name in ('/px100/pickup_trash', '/pickup_trash'):
             cli = ActionClient(self, PickUp, name)
@@ -84,31 +115,71 @@ class BaseLinkPickupTest(Node):
                     return True
         return False
 
+    def _ros2_executable(self) -> str | None:
+        w = shutil.which('ros2')
+        if w:
+            return w
+        for p in (
+            '/opt/ros/jazzy/bin/ros2',
+            '/opt/ros/iron/bin/ros2',
+            '/opt/ros/humble/bin/ros2',
+        ):
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def _spawn_controller_bool(self) -> bool:
+        p = self.get_parameter('spawn_controller')
+        v = p.value
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            return v.lower() in ('true', '1', 'yes')
+        return bool(v)
+
     def _maybe_spawn_controller(self) -> None:
-        if not self.get_parameter('spawn_controller').get_parameter_value().bool_value:
+        if not self._spawn_controller_bool():
+            self.get_logger().info('spawn_controller is false — not spawning px100_arm_controller.')
             return
         if self._pickup_server_already_up():
             self.get_logger().info(
                 'PickUp server already up — not spawning px100_arm_controller.'
             )
             return
-        if shutil.which('ros2') is None:
-            self.get_logger().warn(
-                'spawn_controller: no ros2 in PATH; start the controller manually.'
+        ros2 = self._ros2_executable()
+        if ros2 is None:
+            self.get_logger().error(
+                'spawn_controller: ros2 not found in PATH or /opt/ros/*/bin. '
+                'Source /opt/ros/<distro>/setup.bash and your install/setup.bash, '
+                'or start px100_arm_controller manually.'
             )
             return
         self.get_logger().info(
-            'Spawning px100_arm_controller (ros2 run …) — xs_sdk must already be running.'
+            f'Spawning px100_arm_controller via {ros2} — xs_sdk must already be running.'
         )
         cmd = [
-            'ros2', 'run', 'core', 'px100_arm_controller',
+            ros2, 'run', 'core', 'px100_arm_controller',
             '--ros-args', '-r', '__ns:=/px100',
         ]
         self._controller_proc = subprocess.Popen(
             cmd,
             env=os.environ.copy(),
             start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
+        time.sleep(0.6)
+        if self._controller_proc.poll() is not None:
+            err = b''
+            if self._controller_proc.stderr:
+                err = self._controller_proc.stderr.read()
+            msg = err.decode('utf-8', errors='replace').strip()
+            self.get_logger().error(
+                f'px100_arm_controller exited immediately (code {self._controller_proc.returncode}). '
+                f'Source your workspace (install/setup.bash) so package "core" is available. '
+                f'Stderr: {msg[:1500]}'
+            )
+            self._controller_proc = None
 
     def terminate_spawned_controller(self) -> None:
         if self._controller_proc is None:
@@ -132,17 +203,26 @@ class BaseLinkPickupTest(Node):
         else:
             candidates = ['/px100/pickup_trash', '/pickup_trash']
 
+        per_wait = float(self.get_parameter('action_server_wait_sec').value)
+        if self._controller_proc is not None:
+            self.get_logger().info(
+                f'Waiting up to {per_wait:.0f}s for PickUp after spawn (first boot is slow).'
+            )
+
         for name in candidates:
             cli = ActionClient(self, PickUp, name)
             self.get_logger().info(f'Looking for PickUp action server: {name} ...')
-            if cli.wait_for_server(timeout_sec=5.0):
-                self.get_logger().info(f'Using PickUp server: {name}')
-                return cli
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < per_wait:
+                rclpy.spin_once(self, timeout_sec=0.05)
+                if cli.server_is_ready():
+                    self.get_logger().info(f'Using PickUp server: {name}')
+                    return cli
         self.get_logger().error(
-            'PickUp action not found. Start px100_arm_controller in namespace px100, e.g.:\n'
-            '  ros2 run core px100_arm_controller --ros-args -r __ns:=/px100\n'
-            'Or use the full laptop stack (remaps to /pickup_trash). '
-            'xsarm_control alone does not provide PickUp — only the xs_sdk driver.'
+            'PickUp action not found. Ensure xs_sdk is running, then either:\n'
+            '  source install/setup.bash && ros2 run core px100_arm_controller --ros-args -r __ns:=/px100\n'
+            'Or use the laptop stack (action may be /pickup_trash). '
+            'If using spawn_controller, check stderr above for "package core not found".'
         )
         return None
 
@@ -204,6 +284,17 @@ class BaseLinkPickupTest(Node):
         goal_pt = self._point_base_link_to_goal()
         if goal_pt is None:
             return 1
+
+        if self._bool_param('check_reach') and not self._grasp_pose_reachable(
+            goal_pt.x, goal_pt.y, goal_pt.z
+        ):
+            gf = self.get_parameter('goal_frame').get_parameter_value().string_value
+            self.get_logger().warn(
+                f'Grasp pose is out of reach for PX100 IK in {gf} '
+                f'({goal_pt.x:.3f}, {goal_pt.y:.3f}, {goal_pt.z:.3f}) m — '
+                'move the object closer. Not sending PickUp.'
+            )
+            return 0
 
         goal = PickUp.Goal()
         goal.target_position = goal_pt
