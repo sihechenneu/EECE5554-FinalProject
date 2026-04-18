@@ -9,7 +9,7 @@ Usage:
   python scripts/build_hard_negatives.py \
     --csv data/0404/eval_output/detections.csv \
     --raw-dir data/0404/eval_output/raw \
-    --output-dir datasets/hard_negatives
+    --output-dir data/hard_negatives
 """
 
 import argparse
