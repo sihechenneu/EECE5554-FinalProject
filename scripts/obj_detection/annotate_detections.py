@@ -43,6 +43,7 @@ Usage:
 
 import argparse
 import csv
+import random
 import sys
 from collections import OrderedDict
 from pathlib import Path
@@ -140,9 +141,9 @@ class FrameScheduler:
         self.med_step = max(1, self.N // 60)
         self.exploit_radius = 5
 
-        self._coarse_offset = 0
+        self._coarse_offset = random.randint(0, max(0, self.N - 1))
         self._coarse_cursor = 0
-        self._explore_cursor = 0
+        self._explore_cursor = random.randint(0, max(0, self.N - 1))
         self._exploit_queue = []
         self._explore_counter = 0
         self._level2_initialized = False

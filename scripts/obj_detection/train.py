@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 from ultralytics import YOLO
 from ultralytics.data.utils import check_det_dataset
-workspace_root = Path(__file__).resolve().parents[3]
+workspace_root = Path(__file__).resolve().parents[2]
 
 def parse_args():
     p = argparse.ArgumentParser()

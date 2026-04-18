@@ -2,7 +2,7 @@ import json, os, shutil, random, subprocess, sys
 from pathlib import Path
 from tqdm import tqdm
 
-_WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
+_WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 DATASET_ROOT = _WORKSPACE_ROOT / "data" / "taco_7supercategories"
 TACO_REPO    = _WORKSPACE_ROOT / "TACO"
 VAL_RATIO    = 0.1
