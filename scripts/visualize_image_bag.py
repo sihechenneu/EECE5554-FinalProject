@@ -8,7 +8,13 @@ Stereo topic (/oakd/stereo/image_raw): 16-bit depth is shown as JET colormap (cl
 8-bit is shown as grayscale. Same method as oakd_visualizer.py.
 
 Displays all topics in a single window (grid). Press [Q] to quit.
-Requirements: rclpy, sensor_msgs, numpy, opencv-python
+
+With ``--yolo-topic`` set to a ``vision_msgs/Detection3DArray`` (e.g. spatial
+detections), 3D points are transformed to ``base_link`` via ``tf2`` (same as
+live robot: URDF / camera extrinsics must be published). Coordinates are printed
+to stdout and overlaid when TF is available.
+
+Requirements: rclpy, sensor_msgs, numpy, opencv-python, tf2_ros, tf2_geometry_msgs
 """
 
 import argparse
@@ -16,6 +22,180 @@ import sys
 
 import numpy as np
 import cv2
+
+
+def compute_detection_base_link_coords(
+    tf_buffer, msg, base_frame: str = "base_link",
+    depth_image=None, camera_info=None, nn_size: int = 320,
+):
+    """Transform each detection's 3D pose from ``msg.header.frame_id`` to ``base_frame``.
+
+    When *depth_image* and *camera_info* are provided, we reproject from
+    the aligned depth instead of trusting the VPU's ``spatialCoordinates``.
+    The VPU's on-device spatial calculator uses a letterbox-misaligned ROI
+    that produces ~10 cm depth bias.  The published aligned depth image
+    (same data ``depth_to_scan_node`` uses accurately) gives correct results.
+
+    Returns a list parallel to ``msg.detections``: ``(x, y, z)`` in metres or ``None``
+    if TF failed or no pose.
+    """
+    try:
+        import rclpy.time
+        from rclpy.duration import Duration
+        from tf2_geometry_msgs import do_transform_point
+        from geometry_msgs.msg import PointStamped
+        import tf2_ros
+    except ImportError:
+        return []
+
+    if not hasattr(msg, "detections"):
+        return []
+
+    src = msg.header.frame_id
+    if not src:
+        return [None] * len(msg.detections)
+
+    # If we have depth + intrinsics, override the VPU's frame_id with
+    # the depth camera's frame_id (they match when i_align_depth: true).
+    if camera_info is not None and camera_info.header.frame_id:
+        src = camera_info.header.frame_id
+
+    times = []
+    if msg.header.stamp.sec or msg.header.stamp.nanosec:
+        times.append(rclpy.time.Time.from_msg(msg.header.stamp))
+    times.append(rclpy.time.Time())
+
+    out = []
+    for det in msg.detections:
+        if not det.results or not hasattr(det.results[0], "pose"):
+            out.append(None)
+            continue
+
+        # --- 3D position: prefer depth recomputation over VPU spatial ---
+        pt = _reproject_from_depth(det, depth_image, camera_info, nn_size)
+        if pt is not None:
+            px, py, pz = pt
+        else:
+            pos = det.results[0].pose.pose.position
+            px, py, pz = float(pos.x), float(pos.y), float(pos.z)
+
+        ps = PointStamped()
+        ps.header = msg.header
+        ps.header.frame_id = src
+        ps.point.x = px
+        ps.point.y = py
+        ps.point.z = pz
+
+        ok = None
+        for t in times:
+            try:
+                tf = tf_buffer.lookup_transform(
+                    base_frame, src, t, timeout=Duration(seconds=0.5)
+                )
+                p = do_transform_point(ps, tf)
+                ok = (float(p.point.x), float(p.point.y), float(p.point.z))
+                break
+            except (
+                tf2_ros.LookupException,
+                tf2_ros.ConnectivityException,
+                tf2_ros.ExtrapolationException,
+            ):
+                continue
+        out.append(ok)
+    return out
+
+
+def _reproject_from_depth(det, depth_image, camera_info, nn_size: int = 320):
+    """Recompute 3D position from aligned depth image + camera intrinsics.
+
+    Uses the same math as ``depth_to_scan_node``:
+      1. Map NN-space bbox → depth pixels (letterbox correction)
+      2. Sample median depth from the ROI
+      3. Back-project bbox center using pinhole model
+
+    Returns ``(x, y, z)`` in the camera optical frame (metres) or ``None``.
+    """
+    if depth_image is None or camera_info is None:
+        return None
+
+    fx = camera_info.k[0]
+    fy = camera_info.k[4]
+    cx_cam = camera_info.k[2]
+    cy_cam = camera_info.k[5]
+    depth_h, depth_w = depth_image.shape[:2]
+
+    # --- bbox in NN pixel space ---
+    bcx = det.bbox.center.position.x
+    bcy = det.bbox.center.position.y
+    bsx = det.bbox.size.x if hasattr(det.bbox, 'size') else det.bbox.size_x
+    bsy = det.bbox.size.y if hasattr(det.bbox, 'size') else det.bbox.size_y
+    x1_nn = bcx - bsx / 2
+    y1_nn = bcy - bsy / 2
+    x2_nn = bcx + bsx / 2
+    y2_nn = bcy + bsy / 2
+
+    # --- letterbox correction: NN square → rectangular depth image ---
+    pad_x = (nn_size - depth_w) / 2.0
+    pad_y = (nn_size - depth_h) / 2.0
+    x1 = int(max(0, min(depth_w - 1, x1_nn - pad_x)))
+    y1 = int(max(0, min(depth_h - 1, y1_nn - pad_y)))
+    x2 = int(max(0, min(depth_w - 1, x2_nn - pad_x)))
+    y2 = int(max(0, min(depth_h - 1, y2_nn - pad_y)))
+    if x2 <= x1 or y2 <= y1:
+        return None
+
+    roi = depth_image[y1:y2, x1:x2]
+    valid = roi[roi > 0]
+    if len(valid) == 0:
+        return None
+
+    median_depth = float(np.median(valid))
+    # Convert to metres if 16-bit mm encoding
+    if depth_image.dtype == np.uint16:
+        z_m = median_depth / 1000.0
+    else:
+        z_m = median_depth  # already in metres (32FC1)
+
+    if z_m < 0.01:
+        return None
+
+    # --- pinhole back-projection at bbox center (in depth pixel space) ---
+    img_cx = (x1 + x2) / 2.0
+    img_cy = (y1 + y2) / 2.0
+    x_m = (img_cx - cx_cam) * z_m / fx
+    y_m = (img_cy - cy_cam) * z_m / fy
+
+    return (x_m, y_m, z_m)
+
+
+def maybe_print_base_link_coords(msg, coords, base_frame: str, state: dict) -> None:
+    """Print once per new message stamp (avoids flooding the console)."""
+    sk = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+    if state.get("last_stamp") == sk:
+        return
+    state["last_stamp"] = sk
+
+    if not coords or all(c is None for c in coords):
+        if not state.get("warned_tf"):
+            state["warned_tf"] = True
+            print(
+                f"[{base_frame}] TF: could not transform (need /tf with "
+                f"{msg.header.frame_id!r} → {base_frame}; play robot URDF or static TF?)"
+            )
+        return
+
+    print(f"[{base_frame}] frame_id={msg.header.frame_id!r} stamp={sk[0]}.{sk[1]:09d}")
+    for i, c in enumerate(coords):
+        if c is None:
+            continue
+        cid = ""
+        if i < len(msg.detections) and msg.detections[i].results:
+            cid = getattr(
+                msg.detections[i].results[0].hypothesis, "class_id", str(i)
+            )
+        print(
+            f"  det {i} {cid!r}: ({c[0]:.3f}, {c[1]:.3f}, {c[2]:.3f}) m"
+        )
 
 
 def image_msg_to_bgr(msg, topic: str = "", rgb_topic_as_rgb: bool = False, stereo_max_depth_mm: float = 2000.0):
@@ -94,8 +274,33 @@ def main():
                         help="For stereo topic: max depth in mm for colormap (default 2000). Clipped above this.")
     parser.add_argument("--yolo-topic", type=str, default="",
                         help="Optional. Topic name for yolov8_msgs/Yolov8Inference to draw bounding boxes.")
+    parser.add_argument("--nn-size", type=int, default=320,
+                        help="Square NN input resolution in pixels (default 320). Used for letterbox correction.")
     parser.add_argument("--max-object-size", type=float, default=0.15,
                         help="Max 3D bbox dimension in meters. Oversized objects drawn in red (default 0.15).")
+    parser.add_argument(
+        "--base-frame",
+        type=str,
+        default="base_link",
+        help="TF target frame for 3D pose print/overlay (default base_link).",
+    )
+    parser.add_argument(
+        "--depth-topic",
+        type=str,
+        default="/oakd/stereo/image_raw",
+        help="Depth image topic for 3D recomputation (default /oakd/stereo/image_raw).",
+    )
+    parser.add_argument(
+        "--camera-info-topic",
+        type=str,
+        default="/oakd/stereo/camera_info",
+        help="CameraInfo topic for intrinsics (default /oakd/stereo/camera_info).",
+    )
+    parser.add_argument(
+        "--no-print-base-link",
+        action="store_true",
+        help="Do not print object coordinates in base_frame to stdout.",
+    )
     args = parser.parse_args()
 
     try:
@@ -141,11 +346,42 @@ def main():
     class MultiImageSubscriber(Node):
         def __init__(self):
             super().__init__("visualize_rgb_topics_node")
+            try:
+                import tf2_ros
+
+                self.tf_buffer = tf2_ros.Buffer()
+                self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+            except ImportError:
+                self.tf_buffer = None
+                self.tf_listener = None
+
             for topic in topics:
                 self.create_subscription(Image, topic, lambda msg, t=topic: self.callback(msg, t), 1)
             
             if yolo_topic:
                 self.create_subscription(YoloMsgClass, yolo_topic, self.yolo_callback, 1)
+
+            # Depth + CameraInfo for 3D recomputation (bypasses VPU spatial)
+            self._depth_image = None
+            self._camera_info = None
+            from sensor_msgs.msg import CameraInfo
+            self.create_subscription(
+                Image, args.depth_topic, self._depth_cb, 1)
+            self.create_subscription(
+                CameraInfo, args.camera_info_topic, self._caminfo_cb, 1)
+
+        def _depth_cb(self, msg):
+            h, w = msg.height, msg.width
+            enc = msg.encoding.upper().replace(' ', '')
+            if enc in ('16UC1', '16U_C1', 'MONO16', 'TYPE_16UC1'):
+                self._depth_image = np.frombuffer(
+                    msg.data, dtype=np.uint16).reshape(h, w)
+            elif enc in ('32FC1', 'TYPE_32FC1'):
+                self._depth_image = np.frombuffer(
+                    msg.data, dtype=np.float32).reshape(h, w)
+
+        def _caminfo_cb(self, msg):
+            self._camera_info = msg
 
         def yolo_callback(self, msg):
             nonlocal latest_yolo
@@ -167,6 +403,8 @@ def main():
 
     max_side = args.max_size
     win_name = "RGB topics [Q] quit"
+    print_base_link = not args.no_print_base_link
+    base_link_state: dict = {}
 
     try:
         while rclpy.ok():
@@ -180,13 +418,32 @@ def main():
 
             cell_size = max_side
             cells = []
+
+            bl_coords: list = []
+            if (
+                yolo_topic
+                and latest_yolo is not None
+                and hasattr(latest_yolo, "detections")
+                and node.tf_buffer is not None
+            ):
+                bl_coords = compute_detection_base_link_coords(
+                    node.tf_buffer, latest_yolo, args.base_frame,
+                    depth_image=node._depth_image,
+                    camera_info=node._camera_info,
+                    nn_size=args.nn_size,
+                )
+                if print_base_link:
+                    maybe_print_base_link_coords(
+                        latest_yolo, bl_coords, args.base_frame, base_link_state
+                    )
+
             for topic in topics:
                 if latest[topic] is None:
                     cells.append(np.zeros((cell_size, cell_size, 3), dtype=np.uint8))
                     continue
                 bgr_orig, _ = latest[topic]
                 # Add bottom margin so bbox annotations are never clipped
-                bgr = cv2.copyMakeBorder(bgr_orig.copy(), 0, 30, 0, 0,
+                bgr = cv2.copyMakeBorder(bgr_orig.copy(), 0, 55, 0, 0,
                                          cv2.BORDER_CONSTANT, value=(0, 0, 0))
 
                 # Draw YOLO bounding boxes on the original resolution before resize
@@ -198,7 +455,7 @@ def main():
                             cv2.putText(bgr, det.class_name, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
                     elif hasattr(latest_yolo, 'detections'):
                         max_obj_size = args.max_object_size
-                        for det in latest_yolo.detections:
+                        for di, det in enumerate(latest_yolo.detections):
                             class_id = ""
                             if len(det.results) > 0:
                                 class_id = getattr(det.results[0].hypothesis, 'class_id', "")
@@ -232,23 +489,27 @@ def main():
                             x2 = cx + sx / 2
                             y2 = cy + sy / 2
                             
-                            h_img, w_img = bgr.shape[:2]
+                            # Use original image dims (before annotation padding)
+                            h_orig, w_orig = bgr_orig.shape[:2]
                             if sx <= 1.05 and sy <= 1.05 and cx <= 1.05 and cy <= 1.05:
-                                x1 *= w_img
-                                y1 *= h_img
-                                x2 *= w_img
-                                y2 *= h_img
+                                x1 *= w_orig
+                                y1 *= h_orig
+                                x2 *= w_orig
+                                y2 *= h_orig
                             else:
-                                # Fix Geometry Miscalculation:
-                                # The VPU publishes boxes in the stretched square NN space (e.g., 320x320).
-                                # The source image is rectangular (e.g., 320w x 240h).
-                                # To map it perfectly back, we un-stretch the coordinates!
-                                # Assuming the width is 1:1 (320 -> 320), the NN scale is the image width.
-                                nn_scale = max(w_img, h_img) 
-                                x1 = (x1 / nn_scale) * w_img
-                                x2 = (x2 / nn_scale) * w_img
-                                y1 = (y1 / nn_scale) * h_img
-                                y2 = (y2 / nn_scale) * h_img
+                                # Letterbox correction:
+                                # The VPU publishes boxes in the square NN space
+                                # (e.g. 320x320). The preview is rectangular
+                                # (e.g. 320x240) and was letterboxed (padded) into
+                                # the square.  Subtract the padding to recover
+                                # image-space coordinates.
+                                nn_sz = args.nn_size
+                                pad_x = (nn_sz - w_orig) / 2.0
+                                pad_y = (nn_sz - h_orig) / 2.0
+                                x1 = x1 - pad_x
+                                y1 = y1 - pad_y
+                                x2 = x2 - pad_x
+                                y2 = y2 - pad_y
                             
                             x1, y1, x2, y2 = map(int, [x1, y1, x2, y2])
                             bcx_nn = int(det.bbox.center.position.x)
@@ -289,6 +550,17 @@ def main():
                             # Show NN-space pixel coordinates (for tuning pickup_bbox thresholds)
                             cv2.putText(bgr, f"nn:({bcx_nn},{bcy_nn})", (x1, y2 + 10), cv2.FONT_HERSHEY_PLAIN, 0.8, box_color, 1)
                             cv2.putText(bgr, f"px:({x1},{y1})-({x2},{y2})", (x1, y2 + 22), cv2.FONT_HERSHEY_PLAIN, 0.8, box_color, 1)
+                            if di < len(bl_coords) and bl_coords[di] is not None:
+                                bx, by, bz = bl_coords[di]
+                                cv2.putText(
+                                    bgr,
+                                    f"{args.base_frame}:({bx:.2f},{by:.2f},{bz:.2f})",
+                                    (x1, y2 + 38),
+                                    cv2.FONT_HERSHEY_PLAIN,
+                                    0.75,
+                                    (200, 255, 200),
+                                    1,
+                                )
                         
                 h, w = bgr.shape[:2]
                 if max(h, w) > cell_size:

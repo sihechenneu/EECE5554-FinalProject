@@ -58,7 +58,7 @@ class PX100ArmController(Node):
         self.declare_parameter('target_frame', 'px100/base_link')
         self.declare_parameter('arm_base_frame', 'px100/base_link')
         self.declare_parameter('use_fixed_grasp_z', True)
-        self.declare_parameter('pick_grasp_z', -0.11)
+        self.declare_parameter('pick_grasp_z', -0.12)
         self.declare_parameter('pitch_max', PITCH_MAX)
         self.declare_parameter('pitch_min', PITCH_MIN)
         self.declare_parameter('service_call_timeout_sec', 5.0)
