@@ -1,0 +1,20 @@
+# Pose of the PincherX arm base (px100/base_link) relative to the TurtleBot4 base_link.
+# Used by launch/pi.launch.py to publish static TF: parent_frame -> child_frame.
+#
+# Convention: REP-103 on base_link — x forward, y left, z up. Translation in metres;
+# rotation as roll, pitch, yaw in radians (URDF fixed-axis RPY order).
+#
+# Measure or CAD the transform from TurtleBot4 base_link to the arm mounting plate /
+# Interbotix px100 base origin, then fill these values.
+
+# Example below: 9.6 cm → 0.096 m (values MUST be in metres, not cm or mm).
+mount_x: 0.096
+mount_y: -0.0688
+mount_z: 0.208
+mount_roll: 0.0
+mount_pitch: 0.0
+mount_yaw: 0.0
+
+# TF frame names (usually leave as-is)
+parent_frame: base_link
+child_frame: px100/base_link
