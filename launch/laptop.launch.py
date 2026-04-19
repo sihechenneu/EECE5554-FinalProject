@@ -93,13 +93,17 @@ def generate_launch_description():
 
     wait_for_map = ExecuteProcess(
         cmd=['/bin/bash', '-c',
-             'echo "[laptop] Ensuring slam_toolbox is active..."; '
-             'sleep 3; '
-             'ros2 lifecycle set /slam_toolbox configure 2>/dev/null; '
-             'sleep 1; '
-             'ros2 lifecycle set /slam_toolbox activate 2>/dev/null; '
+             'echo "[laptop] Waiting for slam_toolbox to become active..."; '
+             'sleep 5; '
+             'until timeout 10 ros2 lifecycle get /slam_toolbox 2>&1 '
+             '| grep -q "active \\[3\\]"; do '
+             '  echo "[laptop]   slam_toolbox not yet active, waiting..."; '
+             '  sleep 3; '
+             'done; '
+             'echo "[laptop] slam_toolbox is active."; '
              'echo "[laptop] Waiting for /map data..."; '
-             'while ! ros2 topic echo /map --once 2>/dev/null '
+             'while ! timeout 10 ros2 topic echo /map --once '
+             '--qos-durability transient_local 2>/dev/null '
              '| grep -q "frame_id"; do sleep 2; done; '
              'echo "[laptop] /map is publishing!"'],
         output='screen'
@@ -168,6 +172,27 @@ def generate_launch_description():
         LogInfo(msg='[laptop] Starting mission orchestration...'),
         Node(
             package='core',
+            executable='nav_path_guard',
+            name='nav_path_guard',
+            output='screen',
+            parameters=[{
+                'enabled': True,
+                'plan_topic': '/plan',
+                'navigate_action_name': 'navigate_to_pose',
+                'spin_action_name': 'spin',
+                'lookahead_m': 0.35,
+                'backward_dot_threshold': 0.0,
+                'trigger_cooldown_sec': 3.0,
+                'grace_after_spin_sec': 8.0,
+                'max_spins_per_goal': 2,
+                'failed_spin_backoff_sec': 20.0,
+                'max_consecutive_failed_spins': 1,
+                'disable_after_failures_sec': 120.0,
+                'diag_period_sec': 2.0,
+            }],
+        ),
+        Node(
+            package='core',
             executable='mission_state_machine',
             name='mission_state_machine',
             output='screen',
@@ -191,6 +216,7 @@ def generate_launch_description():
                     output='screen',
                     parameters=[
                         os.path.join(pkg_explore, 'config', 'params.yaml'),
+                        os.path.join(_cfg, 'explore_laptop.yaml'),
                         {'use_sim_time': use_sim_time},
                     ],
                     remappings=[('/tf', 'tf'), ('/tf_static', 'tf_static')],

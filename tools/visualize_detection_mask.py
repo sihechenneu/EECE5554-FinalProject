@@ -62,10 +62,14 @@ class DetectionMaskViz(Node):
     def _nn_to_depth_pixel(self, x_nn, y_nn, dw, dh):
         """Map NN-space pixel to depth image pixel.
 
-        Uses the same un-stretch logic as visualize_image_bag.py:
-        nn_scale = max(dw, dh), then scale per axis."""
-        nn_scale = max(dw, dh)
-        return (x_nn / nn_scale) * dw, (y_nn / nn_scale) * dh
+        Letterbox correction: the NN input is square (e.g. 320x320) but
+        the image is rectangular (e.g. 320x240).  The image is centered
+        in the NN square with padding; subtract the padding to recover
+        image-space coordinates."""
+        nn_size = max(dw, dh)
+        pad_x = (nn_size - dw) / 2.0
+        pad_y = (nn_size - dh) / 2.0
+        return x_nn - pad_x, y_nn - pad_y
 
     def _bbox_to_pixels(self, det, w_img, h_img):
         """Convert a Detection3D bbox to depth image pixel coords."""

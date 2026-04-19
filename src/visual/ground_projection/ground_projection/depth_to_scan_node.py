@@ -25,7 +25,7 @@ class DepthToScanNode(Node):
         self.declare_parameter('range_max', 1.0)
         self.declare_parameter('downsample_step', 3)
         self.declare_parameter('min_points_per_bin', 3)
-        self.declare_parameter('crop_right_ratio', 0.33)
+        self.declare_parameter('crop_right_ratio', 0.25)
         # Padding (pixels) added around each YOLO bbox to account for
         # bbox inaccuracy and ensure the full object is masked.
         self.declare_parameter('detection_mask_padding', 15)
@@ -96,22 +96,19 @@ class DepthToScanNode(Node):
 
         The NN input is 320x320 (square).  The preview is i_preview_width x
         i_preview_height (e.g. 320x240), center-cropped from the RGB video
-        and resized, then stretched to 320x320 for the NN.
+        and resized, then **letterboxed** (padded) into 320x320 for the NN
+        (i_keep_preview_aspect_ratio: true).
 
-        When depth and preview share the same resolution and alignment
-        (both derived from the same RGB frame), their pixel spaces match
-        after un-stretching the NN's square input back to the preview
-        aspect ratio.
-
-        For mismatched resolutions, we use the visualize_image_bag.py
-        un-stretch approach: nn_scale = max(dw, dh), then scale per axis.
+        To recover image-space coordinates, subtract the letterbox padding.
         """
         dw = self.camera_info.width
         dh = self.camera_info.height
 
-        nn_scale = max(dw, dh)
-        depth_x = (x_nn / nn_scale) * dw
-        depth_y = (y_nn / nn_scale) * dh
+        nn_size = max(dw, dh)  # square NN side (320 for 320x240 preview)
+        pad_x = (nn_size - dw) / 2.0
+        pad_y = (nn_size - dh) / 2.0
+        depth_x = x_nn - pad_x
+        depth_y = y_nn - pad_y
         return depth_x, depth_y
 
     def _detection_cb(self, msg):

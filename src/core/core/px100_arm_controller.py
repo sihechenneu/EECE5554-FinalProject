@@ -58,9 +58,14 @@ class PX100ArmController(Node):
         self.declare_parameter('target_frame', 'px100/base_link')
         self.declare_parameter('arm_base_frame', 'px100/base_link')
         self.declare_parameter('use_fixed_grasp_z', True)
-        self.declare_parameter('pick_grasp_z', -0.11)
+        self.declare_parameter('pick_grasp_z', -0.12)
         self.declare_parameter('pitch_max', PITCH_MAX)
         self.declare_parameter('pitch_min', PITCH_MIN)
+        self.declare_parameter('service_call_timeout_sec', 5.0)
+        self.declare_parameter('pre_pickup_recover_retries', 1)
+        self.declare_parameter('revive_reboot_arm_group', False)
+        self.declare_parameter('revive_reboot_gripper', True)
+        self.declare_parameter('joint_state_fresh_timeout_sec', 3.0)
 
         self._action_server = ActionServer(
             self, PickUp, 'pickup_trash',
@@ -74,6 +79,7 @@ class PX100ArmController(Node):
             JointSingleCommand, 'commands/joint_single', 10)
 
         self._joint_positions: dict[str, float] = {}
+        self._last_joint_state_time = 0.0
         self.create_subscription(
             JointState, 'joint_states', self._js_cb, 10)
 
@@ -98,6 +104,7 @@ class PX100ArmController(Node):
     def _js_cb(self, msg: JointState):
         for name, pos in zip(msg.name, msg.position):
             self._joint_positions[name] = pos
+        self._last_joint_state_time = time.time()
 
     def _goal_point_to_arm_base(self, tp) -> tuple[float, float, float] | None:
         src = self.get_parameter('target_frame').value
@@ -159,14 +166,25 @@ class PX100ArmController(Node):
         if not self._mode_cli.wait_for_service(timeout_sec=0.0):
             return False
 
-        rclpy.spin_once(self, timeout_sec=1.0)
-        if not all(j in self._joint_positions for j in ARM_JOINTS):
-            self.get_logger().warn('Joint states not received yet (waiting...)')
-            time.sleep(1.0)
-            rclpy.spin_once(self, timeout_sec=1.0)
-            if not all(j in self._joint_positions for j in ARM_JOINTS):
+        deadline = time.monotonic() + 3.0
+        while not all(j in self._joint_positions for j in ARM_JOINTS):
+            if time.monotonic() > deadline:
+                self.get_logger().warn('Joint states not received within 3 s')
                 return False
+            time.sleep(0.1)
 
+        try:
+            self._apply_joint_modes_and_torque()
+        except Exception as e:
+            self.get_logger().error(f'xs_sdk init failed while setting modes/torque: {e}')
+            return False
+
+        self._sdk_ready = True
+        self.get_logger().info('xs_sdk ready — arm initialised.')
+        return True
+
+    def _apply_joint_modes_and_torque(self):
+        """Set waist/gripper modes and enable torque on arm group + gripper."""
         req = OperatingModes.Request()
         req.cmd_type = 'single'
         req.name = 'waist'
@@ -192,13 +210,66 @@ class PX100ArmController(Node):
             req.enable = True
             self._call_sync(self._torque_cli, req)
 
-        self._sdk_ready = True
-        self.get_logger().info('xs_sdk ready — arm initialised.')
+    def _pre_pickup_revive(self) -> bool:
+        """Run before each pick — matches standalone_pickup.py behaviour.
+
+        Reboots gripper (smart) and re-enables torque/modes. Failures are
+        logged but not fatal: the standalone works fine when these calls
+        partially fail, so we push through rather than aborting the pickup.
+        """
+        reboot_ready = self._reboot_cli.wait_for_service(timeout_sec=2.0)
+        if reboot_ready:
+            retries = max(0, int(self.get_parameter('pre_pickup_recover_retries').value))
+            for i in range(retries + 1):
+                try:
+                    if bool(self.get_parameter('revive_reboot_arm_group').value):
+                        self._recover_arm_group()
+                    if bool(self.get_parameter('revive_reboot_gripper').value):
+                        self._recover_gripper()
+                    break
+                except Exception as e:
+                    self.get_logger().warn(
+                        f'Reboot attempt {i + 1}/{retries + 1} failed: {e} — '
+                        'continuing anyway (matches standalone behaviour).'
+                    )
+                    time.sleep(0.2)
+        else:
+            self.get_logger().warn(
+                'reboot_motors not ready — skipping smart-reboot')
+
+        try:
+            self._apply_joint_modes_and_torque()
+        except Exception as e:
+            self.get_logger().warn(
+                f'Failed to re-apply torque/modes before pickup: {e} — '
+                'continuing anyway (motors may already be enabled).'
+            )
+
+        time.sleep(0.1)
+        self.get_logger().info('Pre-pickup revive complete.')
         return True
 
-    def _call_sync(self, client, request):
+    def _call_sync(self, client, request, timeout_sec: float | None = None):
+        if timeout_sec is None:
+            timeout_sec = float(self.get_parameter('service_call_timeout_sec').value)
         future = client.call_async(request)
-        rclpy.spin_until_future_complete(self, future)
+        deadline = time.monotonic() + timeout_sec
+        while not future.done():
+            if time.monotonic() > deadline:
+                try:
+                    future.cancel()
+                except Exception:
+                    pass
+                sname = getattr(client, 'srv_name', 'unknown_service')
+                raise RuntimeError(
+                    f'Service call timed out after {timeout_sec:.2f}s: {sname}'
+                )
+            time.sleep(0.01)
+        if future.exception() is not None:
+            sname = getattr(client, 'srv_name', 'unknown_service')
+            raise RuntimeError(
+                f'Service call failed: {sname}: {future.exception()}'
+            )
         return future.result()
 
     def _set_profile(self, moving_time_ms: int, accel_time_ms: int):
@@ -218,7 +289,11 @@ class PX100ArmController(Node):
 
     def _arm_move(self, label: str, positions: list[float],
                   moving_ms: int = 2000, accel_ms: int = 300) -> bool:
-        self._set_profile(moving_ms, accel_ms)
+        try:
+            self._set_profile(moving_ms, accel_ms)
+        except Exception as e:
+            self.get_logger().error(f'{label}: failed to set profile: {e}')
+            return False
         self.get_logger().info(f'{label}: {[round(v, 4) for v in positions]}')
 
         msg = JointGroupCommand()
@@ -228,10 +303,10 @@ class PX100ArmController(Node):
 
         t0 = time.monotonic()
         while time.monotonic() - t0 < SETTLE_TIMEOUT:
-            rclpy.spin_once(self, timeout_sec=0.05)
             if self._at_target(positions):
                 self.get_logger().info(f'{label}: OK')
                 return True
+            time.sleep(0.05)
 
         self.get_logger().error(f'{label}: timed out')
         return False
@@ -253,8 +328,20 @@ class PX100ArmController(Node):
         req2.profile_acceleration = 0
         self._call_sync(self._mode_cli, req2)
 
+    def _recover_arm_group(self):
+        """Force reboot arm group motors before pickup.
+
+        This is heavier than torque-enable, but helps recover from hard motor
+        faults that leave LEDs flashing red.
+        """
+        req = Reboot.Request()
+        req.cmd_type = 'group'
+        req.name = ARM_GROUP
+        req.enable = True
+        req.smart_reboot = False
+        self._call_sync(self._reboot_cli, req)
+
     def _grip(self, label: str, pwm: int) -> bool:
-        self._recover_gripper()
         self.get_logger().info(f'{label}: PWM={pwm}')
         msg = JointSingleCommand()
         msg.name = 'gripper'
@@ -312,6 +399,9 @@ class PX100ArmController(Node):
             goal_handle.abort()
             result.success = False
             return result
+
+        if not self._pre_pickup_revive():
+            return fail('Pre-pickup revive failed (motor/service fault)')
 
         fb('Initialising — homing arm')
         if not self._arm_move('Home', HOME):
