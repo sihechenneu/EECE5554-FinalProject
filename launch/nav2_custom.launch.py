@@ -16,7 +16,7 @@ import os
 from ament_index_python.packages import get_package_share_directory
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, SetEnvironmentVariable
+from launch.actions import DeclareLaunchArgument, GroupAction, SetEnvironmentVariable, TimerAction
 from launch.substitutions import LaunchConfiguration
 
 from launch_ros.actions import Node, SetParameter
@@ -29,7 +29,6 @@ LIFECYCLE_NODES = [
     'planner_server',
     'behavior_server',
     'bt_navigator',
-    'waypoint_follower',
 ]
 
 
@@ -93,18 +92,20 @@ def generate_launch_description():
                 arguments=['--ros-args', '--log-level', log_level],
                 remappings=remappings,
             ),
-            Node(
-                package='nav2_waypoint_follower',
-                executable='waypoint_follower',
-                name='waypoint_follower',
-                output='screen',
-                parameters=[configured_params],
-                arguments=['--ros-args', '--log-level', log_level],
-                remappings=remappings,
+
+            TimerAction(
+                period=5.0,
+                actions=[
+                    Node(
+                        package='nav2_lifecycle_manager',
+                        executable='lifecycle_manager',
+                        name='lifecycle_manager_navigation',
+                        output='screen',
+                        parameters=[configured_params],
+                        arguments=['--ros-args', '--log-level', log_level],
+                    ),
+                ]
             ),
-            # Lifecycle manager removed — transitions are handled by
-            # the wait_for_nav2 script in laptop.launch.py via CLI calls,
-            # which is more reliable over a discovery server setup.
         ],
     )
 

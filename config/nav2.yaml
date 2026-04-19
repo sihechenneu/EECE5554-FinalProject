@@ -410,6 +410,7 @@ docking_server:
 lifecycle_manager_navigation:
   ros__parameters:
     autostart: true
-    node_names: ['controller_server', 'planner_server', 'behavior_server', 'bt_navigator', 'waypoint_follower']
+    node_names: ['controller_server', 'planner_server', 'behavior_server', 'bt_navigator']
     bond_timeout: 60.0              # was 10.0 → 30.0 → 60.0 — matches SetParameter in launch file
+    service_timeout: 15.0           # fix FastDDS rmw_response timeouts during boot
 

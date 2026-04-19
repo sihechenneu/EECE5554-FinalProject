@@ -74,6 +74,12 @@ class MissionStateMachine(Node):
         
         self.state = MainState.UNDOCK
         
+        self.declare_parameter('demo_mode', False)
+        self.declare_parameter('demo_x_min', 0.5)
+        self.declare_parameter('demo_x_max', 3.0)
+        self.declare_parameter('demo_y_min', 0.0)
+        self.declare_parameter('demo_y_max', 3.0)
+        
         # Parameters
         self.declare_parameter('deposit_x', 0.0)
         self.declare_parameter('deposit_y', 0.0)
@@ -605,6 +611,11 @@ class MissionStateMachine(Node):
             self.last_move_time = time.time()
             
     def transition_to(self, new_state):
+        # Redirect EXPLORE to PATROL in demo mode
+        if new_state == MainState.EXPLORE and self.get_parameter('demo_mode').value:
+            self.get_logger().info('Demo mode: steering EXPLORE transition to PATROL instead.')
+            new_state = MainState.PATROL
+            
         old_state = self.state
         self.get_logger().info(f"Transitioning: {old_state.name} -> {new_state.name}")
 
@@ -645,7 +656,7 @@ class MissionStateMachine(Node):
 
     def _begin_post_undock_180_spin(self, log_prefix: str) -> bool:
         """Queue Nav2 Spin by π rad so the robot faces away from the dock. Returns True if sent."""
-        if not self.spin_client.server_is_ready():
+        if not self.spin_client.wait_for_server(timeout_sec=0.1):
             return False
         self.get_logger().info(
             f'{log_prefix}: Nav2 Spin 180° '
@@ -672,7 +683,7 @@ class MissionStateMachine(Node):
                 if self.is_docked is None:
                     self.get_logger().warn('Waiting for /dock_status to determine dock state...')
                     return
-                if not self.undock_client.server_is_ready():
+                if not self.undock_client.wait_for_server(timeout_sec=0.1):
                     self.get_logger().warn('Undock server not ready yet — retrying next tick.')
                     return
                 self.action_in_progress = True
@@ -725,7 +736,7 @@ class MissionStateMachine(Node):
                     else 'SLAM /map'
                 )
                 self.get_logger().info(f'[PATROL] goal ({gx:.2f}, {gy:.2f}) from {_src}')
-                if not self.nav_client.server_is_ready():
+                if not self.nav_client.wait_for_server(timeout_sec=0.1):
                     self.get_logger().warn("Nav2 server not ready — retrying next tick.")
                     self.action_in_progress = False
                     return
@@ -817,7 +828,7 @@ class MissionStateMachine(Node):
                 goal_msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
 
                 self.get_logger().info(f"Nav approaches target map ({tx:.2f}, {ty:.2f}), dist={dist:.2f}m")
-                if not self.nav_client.server_is_ready():
+                if not self.nav_client.wait_for_server(timeout_sec=0.1):
                     self.get_logger().warn("Nav2 server not ready — retrying next tick.")
                     self.action_in_progress = False
                     return
@@ -897,7 +908,7 @@ class MissionStateMachine(Node):
                     f'{goal_msg.target_position.y:.3f}, '
                     f'{goal_msg.target_position.z:.3f}) — same as standalone_pickup'
                 )
-                if not self.pickup_client.server_is_ready():
+                if not self.pickup_client.wait_for_server(timeout_sec=0.1):
                     self.get_logger().warn("PickUp server not ready — retrying next tick.")
                     self.action_in_progress = False
                     return
@@ -913,7 +924,7 @@ class MissionStateMachine(Node):
                 goal_msg.pose.pose.orientation.w = 1.0
                 
                 self.get_logger().info("Navigating to designated trash deposit zone...")
-                if not self.nav_client.server_is_ready():
+                if not self.nav_client.wait_for_server(timeout_sec=0.1):
                     self.get_logger().warn("Nav2 server not ready — retrying next tick.")
                     self.action_in_progress = False
                     return
@@ -927,7 +938,7 @@ class MissionStateMachine(Node):
             if not self.action_in_progress:
                 self.action_in_progress = True
                 self.get_logger().info('Requesting dock_robot action...')
-                if not self.dock_client.server_is_ready():
+                if not self.dock_client.wait_for_server(timeout_sec=0.1):
                     self.get_logger().warn('Dock server not ready — retrying next tick.')
                     self.action_in_progress = False
                     return
@@ -959,7 +970,7 @@ class MissionStateMachine(Node):
             self.action_in_progress = False
 
     def _start_replan_spin(self, target_yaw_rad):
-        if not self.spin_client.server_is_ready():
+        if not self.spin_client.wait_for_server(timeout_sec=0.1):
             self.get_logger().warn(
                 'Spin server not ready — cannot realign after backward plan.'
             )
@@ -1126,6 +1137,13 @@ class MissionStateMachine(Node):
 
     def _patrol_sample_goal_xy(self) -> tuple[float, float] | None:
         """Random map pose in low-cost cells (prefer Nav2 global costmap = depth boundaries)."""
+        if self.get_parameter('demo_mode').value:
+            xmin = float(self.get_parameter('demo_x_min').value)
+            xmax = float(self.get_parameter('demo_x_max').value)
+            ymin = float(self.get_parameter('demo_y_min').value)
+            ymax = float(self.get_parameter('demo_y_max').value)
+            return (random.uniform(xmin, xmax), random.uniform(ymin, ymax))
+
         from scipy.ndimage import binary_erosion
 
         use_nav = self.get_parameter('patrol_use_nav2_costmap').value
