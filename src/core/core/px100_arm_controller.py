@@ -11,6 +11,7 @@ Prerequisite: xs_sdk running under /px100 namespace.
 """
 
 import math
+import threading
 import time
 
 import rclpy
@@ -29,7 +30,9 @@ from core.pickup_arm_config import (
     ARM_GROUP,
     ARM_JOINTS,
     GRIPPER_CLOSE_PWM,
+    GRIPPER_HOLD_PWM,
     GRIPPER_OPEN_PWM,
+    GRIPPER_STOP_PWM,
     GRIPPER_DELAY,
     GRIP_SETTLE_DELAY,
     HOME,
@@ -86,6 +89,7 @@ class PX100ArmController(Node):
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
         self._sdk_ready = False
+        self._pickup_lock = threading.Lock()
         tf_ = self.get_parameter('target_frame').value
         af = self.get_parameter('arm_base_frame').value
         gz = self.get_parameter('pick_grasp_z').value
@@ -159,14 +163,25 @@ class PX100ArmController(Node):
         if not self._mode_cli.wait_for_service(timeout_sec=0.0):
             return False
 
-        rclpy.spin_once(self, timeout_sec=1.0)
+        t0 = time.monotonic()
+        while (
+            time.monotonic() - t0 < 2.0
+            and not all(j in self._joint_positions for j in ARM_JOINTS)
+        ):
+            time.sleep(0.05)
+
         if not all(j in self._joint_positions for j in ARM_JOINTS):
             self.get_logger().warn('Joint states not received yet (waiting...)')
-            time.sleep(1.0)
-            rclpy.spin_once(self, timeout_sec=1.0)
-            if not all(j in self._joint_positions for j in ARM_JOINTS):
-                return False
+            return False
 
+        if not self._apply_joint_modes_and_torque():
+            return False
+
+        self._sdk_ready = True
+        self.get_logger().info('xs_sdk ready — arm initialised.')
+        return True
+
+    def _apply_joint_modes_and_torque(self) -> bool:
         req = OperatingModes.Request()
         req.cmd_type = 'single'
         req.name = 'waist'
@@ -174,7 +189,8 @@ class PX100ArmController(Node):
         req.profile_type = 'time'
         req.profile_velocity = 2000
         req.profile_acceleration = 300
-        self._call_sync(self._mode_cli, req)
+        if self._call_sync(self._mode_cli, req) is None:
+            return False
 
         req = OperatingModes.Request()
         req.cmd_type = 'single'
@@ -183,22 +199,43 @@ class PX100ArmController(Node):
         req.profile_type = 'velocity'
         req.profile_velocity = 0
         req.profile_acceleration = 0
-        self._call_sync(self._mode_cli, req)
+        if self._call_sync(self._mode_cli, req) is None:
+            return False
 
         for cmd_type, name in [('group', ARM_GROUP), ('single', 'gripper')]:
             req = TorqueEnable.Request()
             req.cmd_type = cmd_type
             req.name = name
             req.enable = True
-            self._call_sync(self._torque_cli, req)
+            if self._call_sync(self._torque_cli, req) is None:
+                return False
 
-        self._sdk_ready = True
-        self.get_logger().info('xs_sdk ready — arm initialised.')
         return True
 
-    def _call_sync(self, client, request):
+    def _pre_pickup_revive(self) -> bool:
+        if self._reboot_cli.wait_for_service(timeout_sec=2.0):
+            self._recover_gripper()
+        else:
+            self.get_logger().warn(
+                'reboot_motors not ready — skipping gripper smart-reboot')
+
+        if not self._apply_joint_modes_and_torque():
+            self.get_logger().error('Failed to reapply arm/gripper modes and torque')
+            return False
+        time.sleep(0.1)
+        self.get_logger().info('Pre-pickup revive complete.')
+        return True
+
+    def _call_sync(self, client, request, timeout_sec: float = 3.0):
         future = client.call_async(request)
-        rclpy.spin_until_future_complete(self, future)
+        t0 = time.monotonic()
+        while not future.done():
+            if time.monotonic() - t0 > timeout_sec:
+                srv_name = getattr(client, 'srv_name', getattr(client, 'service_name', 'unknown service'))
+                self.get_logger().error(
+                    f'Service call to {srv_name} timed out after {timeout_sec:.1f}s')
+                return None
+            time.sleep(0.01)
         return future.result()
 
     def _set_profile(self, moving_time_ms: int, accel_time_ms: int):
@@ -228,7 +265,7 @@ class PX100ArmController(Node):
 
         t0 = time.monotonic()
         while time.monotonic() - t0 < SETTLE_TIMEOUT:
-            rclpy.spin_once(self, timeout_sec=0.05)
+            time.sleep(0.05)
             if self._at_target(positions):
                 self.get_logger().info(f'{label}: OK')
                 return True
@@ -253,121 +290,142 @@ class PX100ArmController(Node):
         req2.profile_acceleration = 0
         self._call_sync(self._mode_cli, req2)
 
-    def _grip(self, label: str, pwm: int) -> bool:
-        self._recover_gripper()
-        self.get_logger().info(f'{label}: PWM={pwm}')
+    def _publish_gripper_pwm(self, pwm: int) -> None:
         msg = JointSingleCommand()
         msg.name = 'gripper'
         msg.cmd = float(pwm)
         self._grip_pub.publish(msg)
+
+    def _grip(self, label: str, pwm: int, post_pwm: int = GRIPPER_STOP_PWM) -> bool:
+        self.get_logger().info(f'{label}: PWM={pwm}')
+        self._publish_gripper_pwm(pwm)
         time.sleep(GRIPPER_DELAY)
+        if post_pwm != pwm:
+            self._publish_gripper_pwm(post_pwm)
+            self.get_logger().info(f'{label}: post PWM={post_pwm}')
         self.get_logger().info(f'{label}: OK')
         return True
 
     def execute_callback(self, goal_handle):
+        if not self._pickup_lock.acquire(blocking=False):
+            self.get_logger().warn('PickUp request rejected: pickup already in progress')
+            goal_handle.abort()
+            result = PickUp.Result()
+            result.success = False
+            return result
+
         tp = goal_handle.request.target_position
         feedback = PickUp.Feedback()
         result = PickUp.Result()
 
-        tf_name = self.get_parameter('target_frame').value
-        self.get_logger().info(
-            f'PickUp request ({tf_name}): ({tp.x:.3f}, {tp.y:.3f}, {tp.z:.3f})')
-
-        if not self._ensure_sdk_ready():
-            self.get_logger().error('xs_sdk not ready — aborting pickup')
-            goal_handle.abort()
-            result.success = False
-            return result
-
-        arm_pt = self._goal_point_to_arm_base(tp)
-        if arm_pt is None:
-            goal_handle.abort()
-            result.success = False
-            return result
-
-        ax, ay, az = arm_pt
-        if self.get_parameter('use_fixed_grasp_z').value:
-            az = float(self.get_parameter('pick_grasp_z').value)
+        try:
+            tf_name = self.get_parameter('target_frame').value
             self.get_logger().info(
-                f'Arm frame after TF (x,y use transformed): ({ax:.3f}, {ay:.3f}), '
-                f'z fixed for IK: {az:.3f}'
-            )
+                f'PickUp request ({tf_name}): ({tp.x:.3f}, {tp.y:.3f}, {tp.z:.3f})')
 
-        plan = self._plan_pick_poses(ax, ay, az)
-        if plan is None:
-            self._arm_move('Home (recovery)', HOME, moving_ms=2000, accel_ms=300)
-            goal_handle.abort()
-            result.success = False
+            if not self._ensure_sdk_ready():
+                self.get_logger().error('xs_sdk not ready — aborting pickup')
+                goal_handle.abort()
+                result.success = False
+                return result
+
+            arm_pt = self._goal_point_to_arm_base(tp)
+            if arm_pt is None:
+                goal_handle.abort()
+                result.success = False
+                return result
+
+            ax, ay, az = arm_pt
+            if self.get_parameter('use_fixed_grasp_z').value:
+                az = float(self.get_parameter('pick_grasp_z').value)
+                self.get_logger().info(
+                    f'Arm frame after TF (x,y use transformed): ({ax:.3f}, {ay:.3f}), '
+                    f'z fixed for IK: {az:.3f}'
+                )
+
+            plan = self._plan_pick_poses(ax, ay, az)
+            if plan is None:
+                self._arm_move('Home (recovery)', HOME, moving_ms=2000, accel_ms=300)
+                goal_handle.abort()
+                result.success = False
+                return result
+            reach_joints, lower_joints, lift_joints = plan
+
+            if not self._pre_pickup_revive():
+                goal_handle.abort()
+                result.success = False
+                return result
+
+            def fb(status):
+                feedback.status = status
+                goal_handle.publish_feedback(feedback)
+                self.get_logger().info(f'  [{status}]')
+
+            def fail(reason):
+                self.get_logger().error(f'Pickup FAILED: {reason}')
+                self._publish_gripper_pwm(GRIPPER_STOP_PWM)
+                self._arm_move('Home (recovery)', HOME, moving_ms=2000, accel_ms=300)
+                goal_handle.abort()
+                result.success = False
+                return result
+
+            fb('Initialising — homing arm')
+            if not self._arm_move('Home', HOME):
+                return fail('Home failed')
+            if not self._grip('Open', GRIPPER_OPEN_PWM):
+                return fail('Gripper open failed')
+
+            fb('Reaching toward object (IK reach)')
+            if not self._arm_move('Reach', reach_joints, moving_ms=1500, accel_ms=300):
+                return fail('Reach failed')
+
+            fb('Lowering to grasp (IK)')
+            if not self._arm_move('Lower', lower_joints, moving_ms=2500, accel_ms=500):
+                return fail('Lower failed')
+            time.sleep(GRIP_SETTLE_DELAY)
+
+            fb('Grasping')
+            if not self._grip('Close', GRIPPER_CLOSE_PWM, post_pwm=GRIPPER_HOLD_PWM):
+                return fail('Grasp failed')
+
+            fb('Lifting')
+            if not self._arm_move('Lift', lift_joints, moving_ms=1500, accel_ms=300):
+                return fail('Lift failed')
+
+            fb('Rotating to deposit')
+            if not self._arm_move('Rotate', ROTATE, moving_ms=2000, accel_ms=300):
+                return fail('Rotate failed')
+            time.sleep(2.0)
+
+            fb('Placing')
+            if not self._arm_move('PlaceHigh', PLACE_HIGH, moving_ms=3000, accel_ms=500):
+                return fail('Place failed')
+            time.sleep(GRIP_SETTLE_DELAY)
+
+            fb('Releasing')
+            if not self._grip('Release', GRIPPER_OPEN_PWM):
+                return fail('Release failed')
+
+            fb('Returning home')
+            if not self._arm_move('Home', HOME, moving_ms=2000, accel_ms=300):
+                return fail('Return to home failed')
+
+            fb('Returning to sleep')
+            if not self._arm_move('Sleep', SLEEP, moving_ms=2000, accel_ms=300):
+                return fail('Return to sleep failed')
+
+            self.get_logger().info('=== Pick-and-place DONE ===')
+            goal_handle.succeed()
+            result.success = True
             return result
-        reach_joints, lower_joints, lift_joints = plan
-
-        def fb(status):
-            feedback.status = status
-            goal_handle.publish_feedback(feedback)
-            self.get_logger().info(f'  [{status}]')
-
-        def fail(reason):
-            self.get_logger().error(f'Pickup FAILED: {reason}')
-            self._arm_move('Home (recovery)', HOME, moving_ms=2000, accel_ms=300)
-            goal_handle.abort()
-            result.success = False
-            return result
-
-        fb('Initialising — homing arm')
-        if not self._arm_move('Home', HOME):
-            return fail('Home failed')
-        if not self._grip('Open', GRIPPER_OPEN_PWM):
-            return fail('Gripper open failed')
-
-        fb('Reaching toward object (IK reach)')
-        if not self._arm_move('Reach', reach_joints, moving_ms=1500, accel_ms=300):
-            return fail('Reach failed')
-
-        fb('Lowering to grasp (IK)')
-        if not self._arm_move('Lower', lower_joints, moving_ms=2500, accel_ms=500):
-            return fail('Lower failed')
-        time.sleep(GRIP_SETTLE_DELAY)
-
-        fb('Grasping')
-        if not self._grip('Close', GRIPPER_CLOSE_PWM):
-            return fail('Grasp failed')
-
-        fb('Lifting')
-        if not self._arm_move('Lift', lift_joints, moving_ms=1500, accel_ms=300):
-            return fail('Lift failed')
-
-        fb('Rotating to deposit')
-        if not self._arm_move('Rotate', ROTATE, moving_ms=2000, accel_ms=300):
-            return fail('Rotate failed')
-        time.sleep(2.0)
-
-        fb('Placing')
-        if not self._arm_move('PlaceHigh', PLACE_HIGH, moving_ms=3000, accel_ms=500):
-            return fail('Place failed')
-        time.sleep(GRIP_SETTLE_DELAY)
-
-        fb('Releasing')
-        if not self._grip('Release', GRIPPER_OPEN_PWM):
-            return fail('Release failed')
-
-        fb('Returning home')
-        if not self._arm_move('Home', HOME, moving_ms=2000, accel_ms=300):
-            return fail('Return to home failed')
-
-        fb('Returning to sleep')
-        if not self._arm_move('Sleep', SLEEP, moving_ms=2000, accel_ms=300):
-            return fail('Return to sleep failed')
-
-        self.get_logger().info('=== Pick-and-place DONE ===')
-        goal_handle.succeed()
-        result.success = True
-        return result
+        finally:
+            self._pickup_lock.release()
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = PX100ArmController()
-    executor = MultiThreadedExecutor()
+    executor = MultiThreadedExecutor(num_threads=4)
     try:
         rclpy.spin(node, executor=executor)
     except KeyboardInterrupt:
