@@ -44,19 +44,19 @@ bt_navigator:
 controller_server:
   ros__parameters:
     enable_stamped_cmd_vel: true
-    controller_frequency: 5.0        # was 10.0 — utterly prevents lifecycle deadlock completely
+    controller_frequency: 10.0
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.5
     min_theta_velocity_threshold: 0.001
-    failure_tolerance: 0.5          # was 0.3 — gives MPPI more attempts before declaring failure
+    failure_tolerance: 0.1          # was 0.2 — give up on an invalid MPPI plan faster so BT recovery (spin/clear) fires sooner
     progress_checker_plugins: ["progress_checker"]
     goal_checker_plugins: ["general_goal_checker"]
     controller_plugins: ["FollowPath"]
     use_realtime_priority: false
     progress_checker:
       plugin: "nav2_controller::SimpleProgressChecker"
-      required_movement_radius: 0.3   # was 0.5 — less movement required to count as "progressing"
-      movement_time_allowance: 15.0   # was 10.0 — more time before declaring stuck
+      required_movement_radius: 0.10  # demo: small motions count as progress in the 3x3 area
+      movement_time_allowance: 3.0    # was 6.0 — abort stuck goals in half the time so BT enters the recovery round-robin (spin) faster
     general_goal_checker:
       stateful: true
       plugin: "nav2_controller::SimpleGoalChecker"
@@ -64,20 +64,20 @@ controller_server:
       yaw_goal_tolerance: 0.25
     FollowPath:
       plugin: "nav2_mppi_controller::MPPIController"
-      time_steps: 20                # was 30 — reduces rollout compute on RPi4
-      model_dt: 0.2                 # was 0.1 — MUST match 1/controller_frequency (1/5.0 = 0.2)
-      batch_size: 200               # was 500 — utterly prevents Raspberry Pi CPU spike
+      time_steps: 30
+      model_dt: 0.1
+      batch_size: 500
       ax_max: 1.5
       ax_min: -1.5
       ay_max: 1.5
       az_max: 1.75
       vx_std: 0.2
       vy_std: 0.2
-      wz_std: 0.6                    # was 0.4 — explore more spinning trajectories
+      wz_std: 0.9                    # was 0.6 → 0.9 — much wider rotation-sample spread so MPPI finds turn-out trajectories when forward is blocked
       vx_max: 0.20                   # was 0.25 — slower forward makes spin-first cheaper
       vx_min: -0.175
       vy_max: 0.25
-      wz_max: 1.2                    # was 0.95 — allow faster rotation
+      wz_max: 1.6                    # was 1.2 — headroom for aggressive turns when unsticking
       iteration_count: 1
       prune_distance: 1.7
       transform_tolerance: 1.0
@@ -110,19 +110,19 @@ controller_server:
         cost_weight: 5.0             # was 3.0 — stronger incentive to face the goal
         threshold_to_consider: 0.5
       PreferForwardCritic:
-        enabled: true
+        enabled: false               # was true (w=2.0) — turn-in-place should not be penalised; prevents stuck-stationary behavior
         cost_power: 1
-        cost_weight: 2.0             # was 5.0 — less penalty for non-forward motion
+        cost_weight: 0.0
         threshold_to_consider: 0.5
       CostCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 3.81
-        critical_cost: 300.0
+        cost_weight: 12.0
+        critical_cost: 220.0
         consider_footprint: true
         collision_cost: 1000000.0
         near_goal_distance: 1.0
-        trajectory_point_step: 2
+        trajectory_point_step: 1
       PathAlignCritic:
         enabled: true
         cost_power: 1
@@ -151,15 +151,15 @@ local_costmap:
   local_costmap:
     ros__parameters:
       enable_stamped_cmd_vel: true
-      update_frequency: 2.0         # was 1.0 — faster recovery after costmap clear
-      publish_frequency: 1.0        # was 2.0
+      update_frequency: 5.0
+      publish_frequency: 3.0
       global_frame: odom
       robot_base_frame: base_link
       transform_tolerance: 1.0
       rolling_window: true
       width: 3
       height: 3
-      resolution: 0.06
+      resolution: 0.04
       footprint: "[[ 0.189,  0.000],
                   [ 0.134, -0.134],
                   [ 0.000, -0.189],
@@ -173,8 +173,8 @@ local_costmap:
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.45
+        cost_scaling_factor: 2.5
+        inflation_radius: 0.30
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
@@ -189,6 +189,7 @@ local_costmap:
           raytrace_min_range: 0.0
           obstacle_max_range: 2.5
           obstacle_min_range: 0.0
+          observation_persistence: 0.2
         projected_depth_scan:
           topic: /projected_depth_scan
           max_obstacle_height: 0.40
@@ -199,6 +200,7 @@ local_costmap:
           raytrace_min_range: 0.0
           obstacle_max_range: 1.0
           obstacle_min_range: 0.0
+          observation_persistence: 0.2
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true
@@ -254,7 +256,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 4.0
-        inflation_radius: 0.35    # was 0.45 — narrower doorways were being blocked
+        inflation_radius: 0.175   # was 0.35 — reduced for tight demo space
       always_send_full_costmap: true
 
 planner_server:
@@ -301,9 +303,9 @@ behavior_server:
     robot_base_frame: base_link
     transform_tolerance: 1.0
     simulate_ahead_time: 2.0
-    max_rotational_vel: 0.5
-    min_rotational_vel: 0.2
-    rotational_acc_lim: 1.6
+    max_rotational_vel: 1.0         # was 0.5 — BT Spin recovery turns decisively when the robot is stuck
+    min_rotational_vel: 0.3         # was 0.2 — overcome static friction / deadband
+    rotational_acc_lim: 2.0         # was 1.6 — snap into the turn faster
 
 waypoint_follower:
   ros__parameters:
@@ -320,7 +322,7 @@ waypoint_follower:
 velocity_smoother:
   ros__parameters:
     enable_stamped_cmd_vel: true
-    smoothing_frequency: 10.0       # was 20.0
+    smoothing_frequency: 20.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
     max_velocity: [0.13, 0.0, 0.5]
@@ -341,19 +343,29 @@ collision_monitor:
     cmd_vel_out_topic: "cmd_vel"
     state_topic: "collision_monitor_state"
     transform_tolerance: 1.0
-    source_timeout: 2.0             # was 1.0 — depth scan can drop below 1 Hz on RPi4
+    source_timeout: 0.5
     base_shift_correction: True
     stop_pub_timeout: 2.0
-    polygons: ["FootprintApproach"]
+    # Keep the hard front stop zone active, but do not run the predictive
+    # footprint approach limiter. It throttles intentional in-place spins
+    # during undock even when the rotation is safe.
+    polygons: ["StopZone"]
+    StopZone:
+      type: "polygon"
+      action_type: "stop"
+      points: "[[0.42, 0.23], [0.42, -0.23], [-0.06, -0.23], [-0.06, 0.23]]"
+      min_points: 1
+      visualize: False
+      enabled: True
     FootprintApproach:
       type: "polygon"
       action_type: "approach"
       footprint_topic: "local_costmap/published_footprint"
-      time_before_collision: 1.2
-      simulation_time_step: 0.1
-      min_points: 6
+      time_before_collision: 1.8
+      simulation_time_step: 0.05
+      min_points: 2
       visualize: False
-      enabled: True
+      enabled: False
     observation_sources: ["scan", "projected_depth_scan"]
     scan:
       type: "scan"
@@ -408,4 +420,3 @@ lifecycle_manager_navigation:
     autostart: true
     node_names: ['controller_server', 'planner_server', 'behavior_server', 'bt_navigator', 'waypoint_follower']
     bond_timeout: 60.0              # was 10.0 → 30.0 → 60.0 — matches SetParameter in launch file
-

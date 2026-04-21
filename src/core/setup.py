@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'mission_state_machine = core.mission_state_machine:main',
             'px100_arm_controller = core.px100_arm_controller:main',
+            'static_map_publisher = core.static_map_publisher:main',
             # 'scan_merger = core.scan_merger:main',
         ],
     },

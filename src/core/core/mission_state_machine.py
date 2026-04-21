@@ -11,6 +11,7 @@ from rclpy.node import Node
 from rclpy.action import ActionClient
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.duration import Duration
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
 import tf2_ros
 from tf2_geometry_msgs import do_transform_point
@@ -85,10 +86,15 @@ class MissionStateMachine(Node):
         self.declare_parameter('approach_goal_search_radius_m', 0.9)
         self.declare_parameter('approach_goal_clearance_cells', 1)
         self.declare_parameter('nav_approach_abort_limit', 2)
+        self.declare_parameter('demo_patrol_enabled', False)
+        self.declare_parameter('patrol_area_center_x', 0.0)
+        self.declare_parameter('patrol_area_center_y', 0.0)
+        self.declare_parameter('patrol_area_size_x', 3.0)
+        self.declare_parameter('patrol_area_size_y', 3.0)
         # Pickup zone: bbox center must be in this region of the NN input
         # frame (320x320) to trigger pickup.  Lower-right = arm's reach zone.
         self.declare_parameter('pickup_bbox_x_min', 230.0)  # right side of 320-wide frame (~84%)
-        self.declare_parameter('pickup_bbox_y_min', 285.0)  # lower part of 320-tall frame (~89%)
+        self.declare_parameter('pickup_bbox_y_min', 275.0)  # lower part of 320-tall frame (~89%)
         self.declare_parameter('max_object_size', 0.15)     # max 3D bbox dimension (m) — PincherX 100 gripper limit
         # PickUp: fixed grasp target in arm base frame (matches standalone_pickup defaults).
         self.declare_parameter('pickup_target_frame', 'px100/base_link')
@@ -104,18 +110,25 @@ class MissionStateMachine(Node):
         
         # Dock status tracking
         self.is_docked = None  # None = unknown, True/False from /dock_status
+        self._last_logged_dock_status = None
+        map_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
 
         # Subscriptions
         self.create_subscription(DockStatus, '/dock_status', self.dock_status_cb, 10, callback_group=self.cb_group)
         self.create_subscription(Detection3DArray, '/oakd/nn/spatial_detections', self.yolo_cb, 10, callback_group=self.cb_group)
         self.create_subscription(BatteryState, '/battery_state', self.battery_cb, 10, callback_group=self.cb_group)
-        self.create_subscription(OccupancyGrid, '/map', self.map_cb, 10, callback_group=self.cb_group)
+        self.create_subscription(OccupancyGrid, '/map', self.map_cb, map_qos, callback_group=self.cb_group)
         self.create_subscription(Odometry, '/odom', self.odom_cb, 10, callback_group=self.cb_group)
         
         # Publishers
         self.explore_pub = self.create_publisher(Bool, '/explore/resume', 1)
         self.speed_limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 1)
-        self.cmd_vel_pub = self.create_publisher(TwistStamped, '/cmd_vel', 1)
+        self.cmd_vel_pub = self.create_publisher(TwistStamped, '/cmd_vel_nav', 1)
         
         # Action Clients
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=self.cb_group)
@@ -135,6 +148,8 @@ class MissionStateMachine(Node):
         self._detection_count = 0    # total detections received (any state)
         self._explore_tick = 0       # ticks in EXPLORE state for heartbeat
         self._nav_goal_handle = None # active nav goal (for cancellation)
+        self._pickup_goal_sent_time = 0.0
+        self._pickup_goal_accepted = False
         self._approach_stale_count = 0  # consecutive approach ticks without progress
         self._approach_last_dist = None
         self._nav_approach_abort_count = 0
@@ -143,6 +158,8 @@ class MissionStateMachine(Node):
         self.last_pose = None
         self.last_move_time = time.time()
         self._nav_reject_backoff_until = 0.0  # throttle retries on goal rejection
+        self._undock_retry_backoff_until = 0.0
+        self._last_waiting_for_map_log = 0.0
 
         # Timer loop for state machine management
         self.timer = self.create_timer(1.0, self.state_machine_loop)
@@ -150,9 +167,19 @@ class MissionStateMachine(Node):
         self.get_logger().info('  Subscribed to /oakd/nn/spatial_detections for trash detection')
         self.get_logger().info('  Publishing /explore/resume to control frontier explorer')
         self.get_logger().info('  Using navigate_to_pose action for movement')
+        if self._demo_patrol_enabled():
+            cx, cy, sx, sy = self._patrol_bounds()
+            self.get_logger().info(
+                f'  Demo patrol enabled: random goals constrained to '
+                f'x=[{cx - sx / 2.0:.2f}, {cx + sx / 2.0:.2f}], '
+                f'y=[{cy - sy / 2.0:.2f}, {cy + sy / 2.0:.2f}]'
+            )
         
     def dock_status_cb(self, msg):
         self.is_docked = msg.is_docked
+        if self._last_logged_dock_status != self.is_docked:
+            self.get_logger().info(f'/dock_status is_docked={self.is_docked}')
+            self._last_logged_dock_status = self.is_docked
 
     def _transform_to_map(self, x, y, z, header):
         """Transform a point from detection frame to map frame via TF."""
@@ -347,12 +374,50 @@ class MissionStateMachine(Node):
             msg = Bool()
             msg.data = False
             self.explore_pub.publish(msg)
+
+    def _demo_patrol_enabled(self) -> bool:
+        return bool(self.get_parameter('demo_patrol_enabled').value)
+
+    def _search_state(self) -> MainState:
+        return MainState.PATROL if self._demo_patrol_enabled() else MainState.EXPLORE
+
+    def _patrol_bounds(self) -> tuple[float, float, float, float]:
+        cx = float(self.get_parameter('patrol_area_center_x').value)
+        cy = float(self.get_parameter('patrol_area_center_y').value)
+        sx = max(0.0, float(self.get_parameter('patrol_area_size_x').value))
+        sy = max(0.0, float(self.get_parameter('patrol_area_size_y').value))
+        return cx, cy, sx, sy
+
+    def _patrol_bounds_mask(
+        self,
+        width: int,
+        height: int,
+        origin_x: float,
+        origin_y: float,
+        res: float,
+    ):
+        cx, cy, sx, sy = self._patrol_bounds()
+        min_x = cx - sx / 2.0
+        max_x = cx + sx / 2.0
+        min_y = cy - sy / 2.0
+        max_y = cy + sy / 2.0
+
+        xs = origin_x + (np.arange(width) + 0.5) * res
+        ys = origin_y + (np.arange(height) + 0.5) * res
+        return (
+            (xs[np.newaxis, :] >= min_x)
+            & (xs[np.newaxis, :] <= max_x)
+            & (ys[:, np.newaxis] >= min_y)
+            & (ys[:, np.newaxis] <= max_y)
+        )
             
     def state_machine_loop(self):
         if self.state == MainState.UNDOCK:
             if not self.action_in_progress:
+                if time.time() < self._undock_retry_backoff_until:
+                    return
                 # If dock_status says already undocked, do a 180° spin (the auto-undock
-                # only backs off the contacts without turning around) then go to EXPLORE.
+                # only backs off the contacts without turning around) then start searching.
                 if self.is_docked is False:
                     self.get_logger().info('Already undocked (dock_status). Spinning 180° to face away from dock...')
                     self.action_in_progress = True
@@ -401,6 +466,14 @@ class MissionStateMachine(Node):
         elif self.state == MainState.PATROL:
             if time.time() < self._nav_reject_backoff_until:
                 return
+            if not self.action_in_progress and self.map_data is None:
+                now = time.time()
+                if now - self._last_waiting_for_map_log > 5.0:
+                    self.get_logger().warn(
+                        'PATROL waiting for /map. Check map_server is active and /map QoS is transient local.'
+                    )
+                    self._last_waiting_for_map_log = now
+                return
             if not self.action_in_progress and self.map_data is not None:
                 width = self.map_data.info.width
                 height = self.map_data.info.height
@@ -415,10 +488,18 @@ class MissionStateMachine(Node):
                 # Erode: a cell is safe only if every neighbour is also free
                 from scipy.ndimage import binary_erosion
                 safe_mask = binary_erosion(free_mask, iterations=3)  # ~3 cells = 0.18 m clearance
+                if self._demo_patrol_enabled():
+                    bounds_mask = self._patrol_bounds_mask(width, height, origin_x, origin_y, res)
+                    safe_mask &= bounds_mask
                 safe_indices = np.flatnonzero(safe_mask)
 
                 if len(safe_indices) == 0:
-                    self.get_logger().warn("No safe patrol cells found — waiting for map.")
+                    if self._demo_patrol_enabled():
+                        self.get_logger().warn(
+                            "No safe patrol cells found inside the configured demo bounds — waiting for map."
+                        )
+                    else:
+                        self.get_logger().warn("No safe patrol cells found — waiting for map.")
                     return
 
                 target_idx = int(random.choice(safe_indices))
@@ -432,7 +513,12 @@ class MissionStateMachine(Node):
                 goal_msg.pose.pose.position.y = float(gy)
                 goal_msg.pose.pose.orientation.w = 1.0
                 
-                self.get_logger().info(f"[PATROL] Sending random navigation goal to ({gx:.2f}, {gy:.2f})...")
+                if self._demo_patrol_enabled():
+                    self.get_logger().info(
+                        f"[PATROL] Sending bounded random navigation goal to ({gx:.2f}, {gy:.2f})..."
+                    )
+                else:
+                    self.get_logger().info(f"[PATROL] Sending random navigation goal to ({gx:.2f}, {gy:.2f})...")
                 if not self.nav_client.server_is_ready():
                     self.get_logger().warn("Nav2 server not ready — retrying next tick.")
                     self.action_in_progress = False
@@ -542,6 +628,26 @@ class MissionStateMachine(Node):
                 self.transition_to(MainState.NAV_APPROACH)
                 
         elif self.state == MainState.PICK_UP:
+            if self.action_in_progress and self._pickup_goal_sent_time > 0.0:
+                elapsed = time.time() - self._pickup_goal_sent_time
+                if not self._pickup_goal_accepted and elapsed > 5.0:
+                    self.get_logger().error(
+                        'PickUp action server did not accept/respond within 5 s. '
+                        'Resetting pickup state so the mission does not hang.'
+                    )
+                    self.action_in_progress = False
+                    self._pickup_goal_sent_time = 0.0
+                    self.transition_to(self._search_state())
+                    return
+                if self._pickup_goal_accepted and elapsed > 70.0:
+                    self.get_logger().error(
+                        'PickUp action exceeded 70 s. Returning to search instead of hanging.'
+                    )
+                    self.action_in_progress = False
+                    self._pickup_goal_sent_time = 0.0
+                    self.transition_to(self._search_state())
+                    return
+
             if not self.action_in_progress and self.target_position is not None:
                 self.action_in_progress = True
                 goal_msg = PickUp.Goal()
@@ -583,7 +689,8 @@ class MissionStateMachine(Node):
                     self.get_logger().warn("TF map->base_link stale — retrying next tick.")
                     self.action_in_progress = False
                     return
-                self._send_nav_goal(goal_msg, MainState.EXPLORE, MainState.EXPLORE)
+                search_state = self._search_state()
+                self._send_nav_goal(goal_msg, search_state, search_state)
                 
         elif self.state == MainState.DOCK:
             if not self.action_in_progress:
@@ -624,12 +731,14 @@ class MissionStateMachine(Node):
         try:
             goal_handle = future.result()
         except Exception as e:
-            self.get_logger().warn(f'Spin goal failed: {e} — proceeding to EXPLORE anyway.')
-            self.transition_to(MainState.EXPLORE)
+            search_state = self._search_state()
+            self.get_logger().warn(f'Spin goal failed: {e} — proceeding to {search_state.name} anyway.')
+            self.transition_to(search_state)
             return
         if not goal_handle.accepted:
-            self.get_logger().warn('Spin goal rejected — proceeding to EXPLORE anyway.')
-            self.transition_to(MainState.EXPLORE)
+            search_state = self._search_state()
+            self.get_logger().warn(f'Spin goal rejected — proceeding to {search_state.name} anyway.')
+            self.transition_to(search_state)
             return
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(self._spin_result_callback)
@@ -637,32 +746,44 @@ class MissionStateMachine(Node):
     def _spin_result_callback(self, future):
         from action_msgs.msg import GoalStatus
         if future.result().status == GoalStatus.STATUS_SUCCEEDED:
-            self.get_logger().info('180° spin complete. Starting exploration.')
+            self.get_logger().info(f'180° spin complete. Starting {self._search_state().name}.')
         else:
-            self.get_logger().warn('180° spin failed. Starting exploration anyway.')
-        self.transition_to(MainState.EXPLORE)
+            self.get_logger().warn(f'180° spin failed. Starting {self._search_state().name} anyway.')
+        self.transition_to(self._search_state())
 
     def _undock_goal_response_callback(self, future):
         try:
             goal_handle = future.result()
         except Exception as e:
-            self.get_logger().warn(f'Undock goal failed: {e} — assuming already undocked.')
-            self.transition_to(MainState.EXPLORE)
+            self.get_logger().warn(f'Undock goal request failed: {e} — retrying in 5 s.')
+            self.action_in_progress = False
+            self._undock_retry_backoff_until = time.time() + 5.0
             return
         if not goal_handle.accepted:
-            self.get_logger().warn('Undock goal rejected — assuming already undocked.')
-            self.transition_to(MainState.EXPLORE)
+            self.get_logger().warn('Undock goal rejected — retrying in 5 s.')
+            self.action_in_progress = False
+            self._undock_retry_backoff_until = time.time() + 5.0
             return
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(self._undock_result_callback)
 
     def _undock_result_callback(self, future):
         from action_msgs.msg import GoalStatus
-        if future.result().status == GoalStatus.STATUS_SUCCEEDED:
-            self.get_logger().info('Undocking complete. Starting exploration.')
+        status = future.result().status
+        if status == GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().info(f'Undocking complete. Starting {self._search_state().name}.')
+            self.transition_to(self._search_state())
         else:
-            self.get_logger().warn('Undocking failed. Starting exploration anyway.')
-        self.transition_to(MainState.EXPLORE)
+            status_name = {
+                GoalStatus.STATUS_ABORTED: 'ABORTED',
+                GoalStatus.STATUS_CANCELED: 'CANCELED',
+            }.get(status, f'UNKNOWN({status})')
+            self.get_logger().warn(
+                f'Undocking failed with status {status_name}; '
+                f'/dock_status is_docked={self.is_docked}. Retrying in 5 s.'
+            )
+            self.action_in_progress = False
+            self._undock_retry_backoff_until = time.time() + 5.0
 
     def _tf_map_ready(self):
         """Return True only if a fresh map->base_link transform is available.
@@ -819,27 +940,40 @@ class MissionStateMachine(Node):
             self.transition_to(next_state_on_fail)
         
     def _send_pickup_goal(self, goal_msg):
+        self._pickup_goal_sent_time = time.time()
+        self._pickup_goal_accepted = False
         future = self.pickup_client.send_goal_async(goal_msg)
         future.add_done_callback(self._pickup_goal_response_callback)
 
     def _pickup_goal_response_callback(self, future):
-        goal_handle = future.result()
+        try:
+            goal_handle = future.result()
+        except Exception as e:
+            self.get_logger().error(f'Pickup goal request failed: {e}')
+            self.action_in_progress = False
+            self._pickup_goal_sent_time = 0.0
+            self.transition_to(self._search_state())
+            return
         if not goal_handle.accepted:
             self.get_logger().info('Pickup goal rejected')
-            self.transition_to(MainState.EXPLORE)
+            self._pickup_goal_sent_time = 0.0
+            self.transition_to(self._search_state())
             return
 
+        self._pickup_goal_accepted = True
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(self._pickup_goal_result_callback)
         
     def _pickup_goal_result_callback(self, future):
         result = future.result().result
+        self._pickup_goal_sent_time = 0.0
+        self._pickup_goal_accepted = False
         if result.success:
             self.get_logger().info('Pickup successful! Transitioning to DEPOSIT')
             self.transition_to(MainState.DEPOSIT)
         else:
-            self.get_logger().info('Pickup failed. Returning to EXPLORE')
-            self.transition_to(MainState.EXPLORE)
+            self.get_logger().info(f'Pickup failed. Returning to {self._search_state().name}')
+            self.transition_to(self._search_state())
 
 def main(args=None):
     rclpy.init(args=args)

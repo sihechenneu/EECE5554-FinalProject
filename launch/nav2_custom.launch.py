@@ -4,12 +4,11 @@ Custom Nav2 launch that only starts the nodes we actually use.
 
 The upstream nav2_bringup/navigation_launch.py launches 10 nodes and
 hardcodes all of them in the lifecycle manager's node_names list.
-Unused nodes (smoother_server, velocity_smoother, route_server,
-collision_monitor, docking_server) cause the lifecycle manager to stall
-waiting for their bond responses.
+Unused nodes (smoother_server, route_server, docking_server) cause the
+lifecycle manager to stall waiting for their bond responses.
 
-This file launches only the 5 nodes we need and sets the lifecycle
-manager's node_names accordingly.
+This file launches the navigation nodes plus the velocity smoother and
+collision monitor needed for immediate local obstacle reaction.
 """
 import os
 
@@ -30,6 +29,8 @@ LIFECYCLE_NODES = [
     'behavior_server',
     'bt_navigator',
     'waypoint_follower',
+    'velocity_smoother',
+    'collision_monitor',
 ]
 
 
@@ -64,7 +65,7 @@ def generate_launch_description():
                 output='screen',
                 parameters=[configured_params],
                 arguments=['--ros-args', '--log-level', log_level],
-                remappings=remappings,
+                remappings=remappings + [('cmd_vel', 'cmd_vel_nav')],
             ),
             Node(
                 package='nav2_planner',
@@ -82,7 +83,7 @@ def generate_launch_description():
                 output='screen',
                 parameters=[configured_params],
                 arguments=['--ros-args', '--log-level', log_level],
-                remappings=remappings,
+                remappings=remappings + [('cmd_vel', 'cmd_vel_nav')],
             ),
             Node(
                 package='nav2_bt_navigator',
@@ -102,9 +103,40 @@ def generate_launch_description():
                 arguments=['--ros-args', '--log-level', log_level],
                 remappings=remappings,
             ),
-            # Lifecycle manager removed — transitions are handled by
-            # the wait_for_nav2 script in laptop.launch.py via CLI calls,
-            # which is more reliable over a discovery server setup.
+            Node(
+                package='nav2_velocity_smoother',
+                executable='velocity_smoother',
+                name='velocity_smoother',
+                output='screen',
+                parameters=[configured_params],
+                arguments=['--ros-args', '--log-level', log_level],
+                remappings=remappings + [
+                    ('cmd_vel', 'cmd_vel_nav'),
+                    ('cmd_vel_smoothed', 'cmd_vel_smoothed'),
+                ],
+            ),
+            Node(
+                package='nav2_collision_monitor',
+                executable='collision_monitor',
+                name='collision_monitor',
+                output='screen',
+                parameters=[configured_params],
+                arguments=['--ros-args', '--log-level', log_level],
+                remappings=remappings,
+            ),
+            Node(
+                package='nav2_lifecycle_manager',
+                executable='lifecycle_manager',
+                name='lifecycle_manager_navigation',
+                output='screen',
+                parameters=[{
+                    'use_sim_time': use_sim_time,
+                    'autostart': autostart,
+                    'node_names': LIFECYCLE_NODES,
+                    'bond_timeout': 60.0,
+                }],
+                arguments=['--ros-args', '--log-level', log_level],
+            ),
         ],
     )
 
