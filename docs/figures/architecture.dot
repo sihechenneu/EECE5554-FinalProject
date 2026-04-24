@@ -1,0 +1,114 @@
+digraph ATCS {
+    rankdir=LR;
+    compound=true;
+    newrank=true;
+    fontname="Helvetica";
+    node [fontname="Helvetica", shape=box, style="rounded,filled", fontsize=11];
+    edge [fontname="Helvetica", fontsize=9, color="#555555"];
+    graph [fontsize=14, labelloc=t,
+           label=<<B>Autonomous Trash Collection System (ATCS)</B><BR/><FONT POINT-SIZE="10">TurtleBot 4 + PincherX 100 + OAK-D  |  ROS 2 Jazzy  |  Hybrid Pi + Laptop</FONT>>,
+           nodesep=0.4, ranksep=0.9];
+
+    // ───────────── HARDWARE ─────────────
+    subgraph cluster_hw {
+        label=<<B>Hardware</B>>;
+        style="filled,rounded";
+        fillcolor="#fff4e6";
+        color="#d98e00";
+        fontsize=12;
+
+        oakd    [label=<<B>OAK-D Camera</B><BR/><FONT POINT-SIZE="9">RGB + stereo + VPU</FONT>>, fillcolor="#ffe0b2"];
+        lidar   [label=<<B>RPLidar</B><BR/><FONT POINT-SIZE="9">360° scan</FONT>>, fillcolor="#ffe0b2"];
+        base    [label=<<B>TurtleBot 4 (Create 3)</B><BR/><FONT POINT-SIZE="9">drive + odom + battery</FONT>>, fillcolor="#ffe0b2"];
+        arm     [label=<<B>PincherX 100 Arm</B><BR/><FONT POINT-SIZE="9">5-DoF + gripper</FONT>>, fillcolor="#ffe0b2"];
+    }
+
+    // ───────────── PI (sensors/drivers) ─────────────
+    subgraph cluster_pi {
+        label=<<B>Raspberry Pi 4</B>  —  sensors &amp; drivers>;
+        style="filled,rounded";
+        fillcolor="#e7f5ff";
+        color="#1c7ed6";
+        fontsize=12;
+
+        oakd_drv [fillcolor="#a5d8ff", shape=plain, label=<
+            <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="6" STYLE="rounded">
+              <TR><TD BGCOLOR="#a5d8ff" ALIGN="CENTER"><B>oakd_bringup</B><BR/><FONT POINT-SIZE="9">on-device YOLOv8n (.blob)</FONT></TD></TR>
+              <TR><TD BGCOLOR="#fff9c4" ALIGN="LEFT"><FONT POINT-SIZE="9"><B>✦ </B>On-device YOLOv8n on VPU<BR ALIGN="LEFT"/><B>✦ </B>7-class TACO fine-tune<BR ALIGN="LEFT"/></FONT></TD></TR>
+            </TABLE>>];
+        gp       [label=<<B>ground_projection</B><BR/><FONT POINT-SIZE="9">depth → LaserScan</FONT>>, fillcolor="#a5d8ff"];
+        tb4drv   [fillcolor="#a5d8ff", shape=plain, label=<
+            <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="6" STYLE="rounded">
+              <TR><TD BGCOLOR="#a5d8ff" ALIGN="CENTER"><B>turtlebot4 bringup</B><BR/><FONT POINT-SIZE="9">base + rplidar + URDF</FONT></TD></TR>
+              <TR><TD BGCOLOR="#fff9c4" ALIGN="LEFT"><FONT POINT-SIZE="9"><B>✦ </B>Staged launch w/<BR ALIGN="LEFT"/>   topic-based gates<BR ALIGN="LEFT"/></FONT></TD></TR>
+            </TABLE>>];
+        armdrv   [label=<<B>xsarm_control</B><BR/><FONT POINT-SIZE="9">Dynamixel driver</FONT>>, fillcolor="#a5d8ff"];
+    }
+
+    // ───────────── LAPTOP (compute) ─────────────
+    subgraph cluster_laptop {
+        label=<<B>Laptop</B>  —  compute-bound nodes>;
+        style="filled,rounded";
+        fillcolor="#e6fcf5";
+        color="#0ca678";
+        fontsize=12;
+
+        slam     [label=<<B>SLAM Toolbox</B><BR/><FONT POINT-SIZE="9">/map @ 0.08 m</FONT>>, fillcolor="#96f2d7"];
+        nav2     [fillcolor="#96f2d7", shape=plain, label=<
+            <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="6" STYLE="rounded">
+              <TR><TD BGCOLOR="#96f2d7" ALIGN="CENTER"><B>Nav2</B><BR/><FONT POINT-SIZE="9">MPPI ctrl + costmaps</FONT></TD></TR>
+              <TR><TD BGCOLOR="#fff9c4" ALIGN="LEFT"><FONT POINT-SIZE="9"><B>✦ </B>Tuned for Pi 4<BR ALIGN="LEFT"/>   (MPPI batch 500, 10 Hz)<BR ALIGN="LEFT"/></FONT></TD></TR>
+            </TABLE>>];
+        explore  [label=<<B>explore_lite</B><BR/><FONT POINT-SIZE="9">frontier / bounded patrol</FONT>>, fillcolor="#96f2d7"];
+        spatial  [fillcolor="#96f2d7", shape=plain, label=<
+            <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="6" STYLE="rounded">
+              <TR><TD BGCOLOR="#96f2d7" ALIGN="CENTER"><B>spatial_calculator</B><BR/><FONT POINT-SIZE="9">2D det + depth → 3D</FONT></TD></TR>
+              <TR><TD BGCOLOR="#fff9c4" ALIGN="LEFT"><FONT POINT-SIZE="9"><B>✦ </B>Fuses 2D bbox + stereo<BR ALIGN="LEFT"/>   depth → 3D object pose<BR ALIGN="LEFT"/></FONT></TD></TR>
+            </TABLE>>];
+
+        mission  [fillcolor="#63e6be", shape=plain, label=<
+            <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="6" STYLE="rounded">
+              <TR><TD BGCOLOR="#63e6be" ALIGN="CENTER"><B>mission_state_machine</B><BR/><FONT POINT-SIZE="9">EXPLORE → APPROACH → PICK_UP<BR/>→ DEPOSIT → DOCK</FONT></TD></TR>
+              <TR><TD BGCOLOR="#fff9c4" ALIGN="LEFT"><FONT POINT-SIZE="9"><B>✦ </B>Temporal stability filter<BR ALIGN="LEFT"/>   (3 dets in 2 s)<BR ALIGN="LEFT"/><B>✦ </B>Low-battery → auto-dock<BR ALIGN="LEFT"/></FONT></TD></TR>
+            </TABLE>>];
+        armctrl  [label=<<B>px100_arm_controller</B><BR/><FONT POINT-SIZE="9">PickUp action server</FONT>>, fillcolor="#96f2d7"];
+    }
+
+    // ───────────── INLINE HIGHLIGHT ANNOTATIONS ─────────────
+    // Sticky-note style callouts floated next to relevant modules
+    // using xlabel (external labels don't affect main layout).
+
+    // ───────────── EDGES: hardware → pi drivers ─────────────
+    oakd  -> oakd_drv [label="USB-3"];
+    lidar -> tb4drv   [label="serial"];
+    base  -> tb4drv   [label="USB"];
+    arm   -> armdrv   [label="U2D2"];
+
+    // pi drivers → laptop topics
+    // constraint=false: don't let these edges pull the laptop cluster to the right;
+    // we want the laptop cluster stacked BELOW hardware, left-aligned.
+    oakd_drv -> spatial [label="/oakd/nn/spatial_detections\n/oakd/stereo/image_raw", constraint=false];
+    oakd_drv -> gp      [label="depth"];
+    gp       -> slam    [label="/scan (proj.)", style=dashed, constraint=false];
+    tb4drv   -> slam    [label="/scan, /odom, TF", constraint=false];
+    tb4drv   -> nav2    [label="/odom, TF", constraint=false];
+    tb4drv   -> mission [label="/battery_state", style=dashed, constraint=false];
+
+    // laptop pipeline (internal — these drive the laptop layout)
+    slam     -> nav2    [label="/map"];
+    slam     -> explore [label="/map"];
+    explore  -> nav2    [label="NavigateToPose", style=dashed];
+    spatial  -> mission [label="/yolo/spatial_detections\n(Detection3DArray)"];
+    slam     -> mission [label="/map"];
+
+    mission  -> nav2    [label="NavigateToPose\n(action)", color="#c92a2a", fontcolor="#c92a2a"];
+    mission  -> armctrl [label="PickUp\n(action)",        color="#c92a2a", fontcolor="#c92a2a"];
+    armctrl  -> armdrv  [label="joint cmds", constraint=false];
+
+    // ───── Force laptop cluster to start at the SAME column as hardware ─────
+    // Put the leftmost laptop nodes on the same rank as the leftmost hardware
+    // nodes. Combined with constraint=false above, this stacks the laptop row
+    // below the hardware row with matching left edges.
+    { rank=same; oakd;  spatial; }
+    { rank=same; lidar; slam;    }
+}
