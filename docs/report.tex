@@ -1,0 +1,783 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{siunitx}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{EECE5554-FinalProject: Autonomous Trash Collection System (ATCS)}
+
+\author{\IEEEauthorblockN{Sihe Chen}
+\IEEEauthorblockA{\textit{Khoury College of Computer Sciences} \\
+\textit{Northeastern University} \\
+Boston, MA, USA \\
+chen.sihe1@northeastern.edu}}
+
+\maketitle
+
+\begin{abstract}
+We present an autonomous indoor trash collection system built on a TurtleBot~4 base
+augmented with a PincherX~100 manipulator and a Luxonis OAK-D stereo camera.
+As the system designer, architect, and project manager, I led the
+end-to-end integration of a hybrid Pi + Laptop deployment that combines
+2D~LiDAR SLAM, on-device trash detection, and autonomous pick-and-deposit
+behaviors into a single robot workflow. The project reached the Level~1 and
+Level~2 goals, including a successful end-to-end demonstration of autonomous
+collect-and-dock behavior in a classroom-scale environment. In support of
+improved detection accuracy, I also helped collect additional negative
+samples in the lab and on the showcase carpet background so teammate Sal
+could fine-tune the detector more effectively, which supported the
+detection-accuracy component of our Level~3 goal. This report summarizes
+the system at a high level and focuses on my own contributions to the
+overall architecture, integration, and demo execution.
+\end{abstract}
+
+% =============================================================================
+\section{Introduction}
+% =============================================================================
+
+Autonomous floor-cleaning robots are now commonplace for dust and liquid
+cleanup, but the problem of picking up \emph{discrete} trash items---cans,
+bottles, crumpled paper, caps, cups---from a floor remains largely manual.
+Solving it requires a tightly integrated loop of (i)~real-time visual
+detection, (ii)~metric 3D~localization that is accurate enough to grasp a
+10--\SI{15}{\centi\meter} object, (iii)~collision-free mobile navigation
+through a cluttered and reflective indoor environment, and (iv)~low-payload
+manipulation under strict compute and power budgets. Each of these is
+well-studied in isolation, but their integration on an edge-class platform is
+where most of the engineering difficulty lies.
+
+We build such a system on a TurtleBot~4 (iRobot Create~3 base) augmented with
+a Trossen PincherX~100 (PX100) 4-DoF arm and a Luxonis OAK-D stereo camera,
+running ROS~2~Jazzy. The contribution of the overall project is the
+\emph{integrated, reproducible} pipeline: fine-tuned YOLOv8n inference on the
+OAK-D VPU, stereo-disparity-based 3D~target localization, 2D~LiDAR SLAM with
+Nav2 for navigation, and a behavior state machine coordinating exploration,
+approach, pick-up, and deposit. The platform is resource-constrained---a
+Raspberry~Pi~4 cannot simultaneously run Nav2's MPPI controller, SLAM Toolbox,
+the Create~3 driver, the camera driver, and the mission controller at the
+rates they need---so a \textbf{hybrid Pi + Laptop} split was introduced
+partway through the project and became the production configuration.
+
+This \emph{individual} report describes the system my work focused on:
+the 3D~coordinate pipeline that turns YOLO bounding boxes into metric poses,
+the mission state machine that orchestrates high-level behavior, the hybrid
+launch infrastructure that keeps multi-machine start-up deterministic, the
+camera calibration and depth-to-scan fusion that fixed persistent sensor
+artifacts, and the object-approach logic tuned against rosbag-replay
+regression tests. In parallel, I handled the arm-side integration work
+that made the demo practical: PX100 bring-up on Ubuntu~24 and ROS~2
+Jazzy, gripper mounting and cabling, and the close/open sequence used for
+late-stage pickup debugging. I also ported the PX100 controller driver
+stack and the \texttt{explore\_lite} frontier-exploration package to
+ROS~2~Jazzy with Cursor as the LLM coding agent; the former comes from the
+Interbotix X-Series ROS~1 line and the latter from ROS~1
+\texttt{m-explore}. The full system reached its Level~2
+demonstration (end-to-end collect-and-dock on an unknown object
+position); a partial evaluation of Level~3 targets (per-category
+detection mAP and multi-trial grasp success) is also reported. The
+remainder of the report is organized as: related work
+(\S\ref{sec:rw}), technical approach and implementation
+(\S\ref{sec:approach}), experimental evaluation (\S\ref{sec:eval}),
+outcomes and impact (\S\ref{sec:outcomes}), lessons learned
+(\S\ref{sec:lessons}), limitations and future work (\S\ref{sec:limits}),
+and conclusion (\S\ref{sec:conclusion}).
+
+% =============================================================================
+\section{Related Work}\label{sec:rw}
+% =============================================================================
+
+\subsection{Sensing and Estimation Methods}
+
+\textbf{RGB-D sensing for indoor manipulation.} Structured-light cameras
+(e.g., Intel RealSense) provide dense depth maps at short range but suffer
+from multi-sensor interference and limited outdoor applicability. The Luxonis
+OAK-D~\cite{luxonis2024} uses passive stereo with active IR projection and
+adds a Movidius Myriad-X Vision Processing Unit capable of running quantized
+neural networks on-device. This is attractive for edge platforms: synchronized
+RGB and depth frames share a hardware timestamp, and neural inference does
+not compete for the host CPU. We rely on this property throughout the paper.
+
+\textbf{Object detection for real-time robotics.} The YOLO family of
+single-stage detectors~\cite{jocher2023} gives the best throughput/accuracy
+trade-off for resource-constrained deployment. We fine-tune YOLOv8n (nano)
+because it is small enough to compile to the OAK-D ``blob'' format and
+still respect the VPU's memory limits. Transformer-based detectors and
+vision-language models remain too slow and too large for this budget.
+
+\textbf{Monocular depth as a fallback.} Depth Anything~V2 and MiDaS produce
+dense relative-depth maps that can be scaled with a single metric reference.
+They cope with textureless/reflective regions that defeat stereo, but they
+require substantially more compute. We integrated fallback nodes for
+DA2/MiDaS/FastDepth (see \texttt{scripts/} in the repository) but the final
+system uses stereo depth from the OAK-D directly because it is sufficient
+for the target range (0.3--\SI{1.5}{\meter}) and does not require the
+laptop GPU.
+
+\textbf{3D~coordinate extraction.} Given a 2D bounding box and an aligned
+depth image, a common approach is to take the median depth over a central
+crop of the bounding box and back-project with the camera intrinsics
+\cite{rusu2011}. This avoids the cost of a full point cloud pipeline and
+is robust to per-pixel depth noise at object edges. Our
+\texttt{spatial\_calculator} follows this pattern.
+
+\subsection{Navigation and Localization Approaches}
+
+\textbf{2D~LiDAR SLAM.} SLAM~Toolbox~\cite{macenski2020} is the standard
+graph-based 2D SLAM package in the ROS~2 ecosystem. It supports both
+synchronous and asynchronous modes, loop closure, and map serialization.
+For a classroom-scale environment (${\sim}50$\,m$^2$), its asynchronous
+graph-optimization mode is more than sufficient, and it runs comfortably on
+laptop-class CPU.
+
+\textbf{Navigation stack.} Nav2~\cite{macenski2022} implements a
+behavior-tree-based navigation architecture with pluggable planners (NavFn,
+Theta*, Smac) and controllers (DWB, Regulated Pure Pursuit, MPPI). We use
+MPPI for its smooth behavior around curved indoor obstacles, but with
+reduced batch size (500 vs.\ the default 2000) and \SI{10}{\hertz} control
+rate, because the edge CPU cannot sustain the default settings. Nav2's
+default \texttt{navigation\_launch.py} hard-codes the lifecycle-node list,
+which is incompatible with our custom configuration---one of the practical
+issues this report describes in \S\ref{sec:launch}.
+
+\textbf{Frontier exploration.} For unknown-environment operation we use
+\texttt{explore\_lite}, the ROS~2 port of \texttt{m-explore}, which
+drives Nav2 to the nearest frontier of the unknown region. For the Level~2
+demo in a known classroom, we instead use a bounded random-patrol policy on
+a fixed map, because it gives reproducible, interpretable behavior in a
+short demo window.
+
+\textbf{TurtleBot~4 as a platform.} The TurtleBot~4 integrates natively
+with SLAM Toolbox, Nav2, and the Interbotix X-series
+arms~\cite{clearpath2024,trossen2024}. The Create~3 base provides wheel
+odometry, bump sensors, and a docking station that we use for the
+battery-triggered return behavior.
+
+% =============================================================================
+\section{Technical Approach}\label{sec:approach}
+% =============================================================================
+
+\subsection{Problem Formulation}
+
+Let $\mathbf{x}_k \in SE(2)$ denote the robot base pose in the global
+\texttt{map} frame at time $k$, and let
+$\mathcal{O} = \{\mathbf{o}_i \in \mathbb{R}^3\}_{i=1}^{N}$ denote the set of
+detected trash objects, each expressed in the same \texttt{map} frame. The
+system must (i)~estimate $\mathbf{x}_k$ from LiDAR and wheel odometry,
+(ii)~estimate $\mathbf{o}_i$ from the synchronized RGB-depth stream of the
+OAK-D camera, (iii)~plan a collision-free path from $\mathbf{x}_k$ to a
+pre-grasp pose near $\mathbf{o}_i$, and (iv)~execute an arm trajectory that
+grasps $\mathbf{o}_i$ and deposits it in the on-board bin. Formally,
+
+\begin{align}
+    \mathbf{x}_{k} &= f(\mathbf{x}_{k-1}, \mathbf{u}_{k}) + \mathbf{w}_{k}
+        & \text{(odometry model)}
+        \label{eq:process} \\
+    \mathbf{z}_{k} &= h_{\text{lidar}}(\mathbf{x}_{k}, \mathcal{M}) + \mathbf{v}_{k}
+        & \text{(scan-to-map likelihood)}
+        \label{eq:measurement} \\
+    \mathbf{o}_i^{(\text{map})} &= T^{\text{map}}_{\text{cam}}(\mathbf{x}_k) \cdot \pi^{-1}\!\big(\mathbf{u}_i, \tilde{d}_i; \mathbf{K}\big)
+        & \text{(3D lift)}
+        \label{eq:lift}
+\end{align}
+
+\noindent where $\mathbf{u}_k$ is the odometry twist, $\mathcal{M}$ the 2D
+occupancy grid, $\mathbf{u}_i$ the 2D bounding-box centroid in pixels,
+$\tilde{d}_i$ the median depth in the central crop of the bounding box,
+$\mathbf{K}$ the camera intrinsics, and $T^{\text{map}}_{\text{cam}}$ the
+composite TF chain \texttt{map} $\rightarrow$ \texttt{odom} $\rightarrow$
+\texttt{base\_link} $\rightarrow$ \texttt{oakd\_rgb\_camera\_optical\_frame}.
+Equations~(\ref{eq:process})--(\ref{eq:measurement}) are handled by SLAM
+Toolbox; equation~(\ref{eq:lift}) is implemented in the
+\texttt{spatial\_calculator} node I wrote.
+
+\subsection{Sensor Suite and Platform}
+
+The platform is a TurtleBot~4 (iRobot Create~3 base) carrying an RPLiDAR~A1
+360$^\circ$ planar LiDAR, a Luxonis OAK-D~Pro stereo camera on a custom
+3D-printed bracket, a Trossen PincherX~100 4-DoF arm on the upper deck, a
+downward-facing on-board bin, and an external USB power bank. Compute is
+split between a Raspberry~Pi~4 (\SI{8}{\giga\byte}, on-board) and a laptop
+(RTX~series GPU, connected over a dedicated \SI{5}{\giga\hertz} Wi-Fi link).
+My hardware integration work included the PX100 gripper mounting,
+power delivery, cabling, and the open/close verification used during the
+late-stage pickup debugging.
+
+\begin{figure}[t]
+    \centerline{\includegraphics[width=\columnwidth]{figures/architecture.png}}
+    \caption{System data flow. Hardware (left, orange) feeds Pi-side drivers
+    (middle, blue); laptop-side compute nodes (bottom/right, green) consume
+    the published topics. Red edges are ROS~2 action calls
+    (\texttt{NavigateToPose}, \texttt{PickUp}); dashed edges are optional or
+    status-only. Highlighted callouts (yellow) point to components this
+    report focuses on.}
+    \label{fig:architecture}
+\end{figure}
+
+\subsection{Algorithm Design}
+
+Figure~\ref{fig:architecture} shows the full pipeline. I describe each
+component below, annotating which parts I personally implemented (``my
+work'') vs.\ which I integrated from teammates or from open source.
+
+\subsubsection{On-device perception (integrator)}
+
+The OAK-D runs a 7-class YOLOv8n model (cans, bottles, paper balls, cups,
+lids, and two background ``distractor'' classes) quantized to the OpenVINO
+blob format and compiled for 5 VPU shaves at a $320\times320$ input
+resolution. Training is a fine-tune of a TACO-initialized
+checkpoint~\cite{proencca2020taco} with a classroom-rosbag augmentation
+set generated from 0404/0417 data-collection runs. The on-device model
+publishes \texttt{vision\_msgs/Detection2DArray} together with
+\texttt{/oakd/stereo/image\_raw}. I integrated the compiled blob and
+rewired the camera launch so detections and depth share a single hardware
+pipeline and timestamp (commit: \emph{``separate camera launch from
+yolo\_trash''}, \emph{``simplify camera launch file''}, \emph{``class
+number 80 $\rightarrow$ 7''}).
+
+\subsubsection{3D localization prototype: \texttt{spatial\_calculator} (initial trial)}
+
+I authored the \texttt{spatial\_calculator} package
+(\texttt{src/visual/spatial\_calculator/}, originally created as
+\texttt{scripts/spatial\_calculator.py}) as an early attempt to lift 2D
+detections into metric 3D positions. It consumes 2D detections and the
+aligned depth image, crops a $7\times7$ window at the bounding-box center,
+extracts the median depth $\tilde{d}_i$, and back-projects the centroid to a
+3D~point in the camera optical frame using the camera intrinsics. The output
+is a \texttt{vision\_msgs/Detection3DArray} on
+\texttt{/yolo/spatial\_detections}. A parameter \texttt{yolo\_type} allows
+the node to consume either \texttt{Detection2DArray} or a legacy
+\texttt{Yolov8Inference} message without code changes.
+
+This node was useful for validating the 2D-to-3D lifting math, but it is not
+the final production path. The integrated mission system ultimately
+subscribes to \texttt{/oakd/nn/spatial\_detections} directly and uses those
+detections for approach and pick-up, as reflected in
+\texttt{launch/laptop.launch.py} and \texttt{mission\_state\_machine.py}.
+
+The important design choice is the \emph{median} over a central crop rather
+than a single pixel or full-bbox mean. Pixels at the bounding-box boundary
+frequently straddle the object/floor boundary and return depths inconsistent
+with the object centroid; the median over a central crop rejects those
+outliers cheaply.
+
+\subsubsection{Depth-to-scan fusion (my work)}
+\label{sec:depthscan}
+
+A persistent issue during early demos was the ``white line bug'': Nav2's
+global costmap displayed a horizontal occluding line through the middle of
+the map, preventing any plan that crossed the center of the room. The root
+cause was a miscalibration of the OAK-D mount pitch combined with the
+\texttt{ground\_projection} node projecting depth values onto an incorrect
+ground plane, which created phantom obstacles along the camera's horizon.
+I fixed this in three steps: (i) built a small calibration tool
+(\texttt{tools/calibrate\_extrinsics.py}) that estimates the camera bracket
+roll/pitch/yaw by fitting a plane to the floor region of a stereo point
+cloud; (ii) wired the resulting \texttt{cam\_roll/cam\_pitch/cam\_yaw}
+directly into the URDF via a local xacro
+(\texttt{config/turtlebot4.urdf.xacro}) so there is no separate static-TF
+publisher racing at start-up; and (iii) cropped the right \(1/3\) of the
+depth frame before projection to remove self-detections of the arm and
+masked pixels belonging to detected trash objects so the robot does not
+treat the trash as a wall (commits: \emph{``camera calibration tool''},
+\emph{``override camera extrinsics''}, \emph{``accelerate depth to scan crop
+the right 1/3\ldots''}, \emph{``fix ground projection''}).
+
+\subsubsection{SLAM and navigation (integrator + tuning)}
+
+SLAM Toolbox runs in asynchronous graph mode on the laptop side with a map
+resolution of \SI{0.08}{\meter} (not the default \SI{0.05}{\meter}) and a
+map-update interval of \SI{2.0}{\second}. Nav2 uses MPPI as the local
+controller with a batch size of 500 and a controller frequency of
+\SI{10}{\hertz}. Both are tuned down from their defaults because the Pi
+cannot keep up with the default rates over the Wi-Fi link when the camera
+and arm driver are also publishing. The tuning parameters are in
+\texttt{config/slam.yaml} and \texttt{config/nav2.yaml}.
+
+\subsubsection{Bounded-patrol demo map (my work)}
+
+For the showcase demo I added a \texttt{demo\_patrol} launch argument
+that disables SLAM and \texttt{explore\_lite} and replaces them with a
+static blank map and a bounded-random target sampler centered at
+$(1.5,\,1.5)$\,m. The motion envelope was restricted to a
+$3\,\text{m}\times 3\,\text{m}$ region so the robot stayed inside a
+small, controlled workspace during the public demo. The blank map is
+served by a custom \texttt{static\_map\_publisher} node and a static
+\texttt{map}$\rightarrow$\texttt{odom} TF. This makes the demo repeatable
+and removes SLAM drift as a confounding variable when debugging the
+pickup pipeline.
+
+To make the robot motion feel smoother in that showcase, I also tuned the
+Nav2 configuration in the \texttt{shchen/demo2} branch. The controller
+and costmap settings were adjusted so the base slowed down and re-planned
+less abruptly near the target, which produced cleaner motion in the
+recorded demo run.
+
+\begin{figure}[t]
+    \centerline{\includegraphics[width=\columnwidth]{figures/demo.png}}
+    \caption{Showcase demo screenshot from the final run inside the
+    restricted $3\,\text{m}\times 3\,\text{m}$ area after the Nav2
+    smoothing changes from the \texttt{shchen/demo2} branch.}
+    \label{fig:demo_showcase}
+\end{figure}
+
+\subsubsection{Mission state machine (my work)}
+\label{sec:sm}
+
+The mission state machine (\texttt{src/core/core/mission\_state\_machine.py})
+orchestrates: \texttt{EXPLORE} $\rightarrow$ \texttt{APPROACH} $\rightarrow$
+\texttt{PICK\_UP} $\rightarrow$ \texttt{DEPOSIT} $\rightarrow$ \texttt{DOCK}.
+Key design choices:
+
+\begin{itemize}
+    \item \textbf{Temporal stability filter.} A detection is only committed
+    to the \texttt{APPROACH} state if the same class is detected at least
+    three times within a \SI{2}{\second} sliding window and the centroid
+    has moved less than \SI{15}{\centi\meter} between consecutive
+    detections. This trades a small latency for resilience to single-frame
+    false positives, which are common on reflective surfaces.
+
+    \item \textbf{Approach slow-down.} The state machine sends modified
+    goal poses to Nav2 that start at \SI{0.5}{\meter\per\second} and
+    taper to \SI{0.1}{\meter\per\second} once the robot is within
+    \SI{0.5}{\meter} of the target. This was added after early trials
+    showed the base overshooting the pre-grasp pose when the target
+    was first detected late (commit: \emph{``slow down when approaching
+    the object; stop when the object is at the lower right of the
+    frame''}).
+
+    \item \textbf{Lower-right cancellation.} Because the OAK-D is mounted
+    slightly to the left of the arm base, a detection whose bounding box
+    drifts into the bottom-right quadrant of the frame indicates the
+    object has entered the arm's workspace; at this point the
+    \texttt{NavigateToPose} goal is cancelled and the \texttt{PICK\_UP}
+    state begins, using the last valid 3D~pose.
+
+    \item \textbf{Skip oversized detections.} Bounding boxes covering
+    more than 20\,\% of the image are skipped; they correspond to
+    furniture or walls misclassified as trash and their stereo depth is
+    unreliable (commit: \emph{``skip large objects update pickup''}).
+
+    \item \textbf{Battery gating.} The state machine subscribes to
+    \texttt{/battery\_state}. When \texttt{charge} falls below
+    \SI{20}{\percent} during any non-\texttt{DOCK} state, it transitions
+    to \texttt{DOCK} and commands the Create~3 built-in dock action.
+    The \texttt{EXPLORE} state does \emph{not} start until battery is
+    above \SI{95}{\percent} after undock.
+\end{itemize}
+
+\subsubsection{Arm controller (integrator + grasp logic)}
+
+The \texttt{px100\_arm\_controller} exposes a \texttt{PickUp} action
+(\texttt{geometry\_msgs/Point} goal, \texttt{bool} result) implemented on
+top of the Interbotix \texttt{interbotix\_xs\_modules} Python library,
+which provides analytical inverse kinematics for the 4-DoF PX100. The
+action sequence is: \textsc{pre-grasp} (open gripper, move to $(x, y, z+0.1)$)
+$\rightarrow$ \textsc{grasp} (lower to $(x, y, z)$, close gripper)
+$\rightarrow$ \textsc{lift} (return to home with gripper closed) $\rightarrow$
+\textsc{deposit} (rotate to bin pose, open gripper). In the current
+implementation I tightened the close path so it re-applies PWM mode and
+torque when needed, sends a stronger close PWM, and holds briefly before
+lifting. That change was one of the late-stage fixes that made the pickup
+routine reliable enough for repeated demo runs.
+
+\subsection{Sensor Fusion Strategy}
+
+Two fusion points exist in the pipeline. The first is the LiDAR-plus-depth
+scan augmentation described in \S\ref{sec:depthscan}: the
+\texttt{ground\_projection} node turns the stereo depth image into a
+supplementary \texttt{LaserScan} that is merged with the RPLiDAR scan on
+the Nav2 global costmap. This handles obstacles below the LiDAR plane
+(e.g., the \SI{15}{\centi\meter} bin on the deck) that a 2D LiDAR
+cannot see. The second is temporal: detections that survive the
+3-in-\SI{2}{\second} stability filter are averaged before being lifted to
+3D, which reduces the position variance of a stationary target from
+${\sim}4$\,cm to ${\sim}1.5$\,cm in informal measurements on the recorded
+\texttt{trash\_20260228} bag.
+
+\subsection{Software Implementation}\label{sec:launch}
+
+The software stack is built on ROS~2 Jazzy with colcon and uses a
+hybrid Pi + Laptop deployment.
+
+\textbf{Hybrid launch.} The Pi runs \texttt{launch/pi.launch.py} which
+brings up the Create~3 base, RPLiDAR, OAK-D camera with the on-device YOLO
+blob, robot-description (with calibrated camera extrinsics baked in via
+xacro), \texttt{ground\_projection}, and the Dynamixel arm driver. The
+laptop runs \texttt{launch/laptop.launch.py}, which waits for
+\texttt{/odom} and \texttt{/scan} from the Pi, then starts SLAM (or the
+static demo map), then Nav2, then the mission state machine and the arm
+action server. Both launch files share a crash handler that classifies
+child-process exits as ignorable (\texttt{wait\_for*}, \texttt{tf2\_echo})
+or fatal (propagates a \texttt{Shutdown} event). The laptop side also
+includes a custom \texttt{nav2\_custom.launch.py} wrapper because Nav2's
+default launch file hard-codes the lifecycle-node list. The wrapper starts
+only the nodes used in this project---controller, planner, behavior
+server, BT navigator, waypoint follower, velocity smoother, and collision
+monitor---and then hands lifecycle activation to
+\texttt{nav2\_lifecycle\_manager} using the parameters from
+\texttt{config/nav2.yaml}. In demo-patrol mode the laptop launch also
+swaps SLAM out for the custom \texttt{static\_map\_publisher} and a static
+\texttt{map}$\rightarrow$\texttt{odom} TF, which keeps the Level~2 demo
+repeatable while preserving the same mission code path. A fallback
+single-machine \texttt{launch/system.launch.py} still exists for
+development without a laptop present.
+
+\textbf{Topic-based gates.} Each stage of the launch waits for its
+prerequisites on ROS~2 topics rather than on fixed timers. For example,
+Nav2 does not start until \texttt{ros2 topic type /map} returns a message
+type; the mission state machine does not start until
+\texttt{/oakd/nn/spatial\_detections} exists. This replaced a fragile
+timer-based startup that was racing the Create~3 motor-up sequence early
+in the project and gave flaky ``Nav2 stuck in CONFIGURING'' failures.
+
+\textbf{Custom \texttt{PickUp} action.} The \texttt{core\_interfaces}
+package defines:
+\begin{verbatim}
+# PickUp.action
+geometry_msgs/Point target_position  # goal
+---
+bool   success                       # result
+---
+string status                        # feedback
+\end{verbatim}
+
+\textbf{Networking.} The Pi and laptop discover each other via FastDDS
+with a wildcard (\texttt{0.0.0.0}) address because the robot's IP on the
+lab Wi-Fi is dynamic. ROS domain ID is fixed to 42 to isolate from other
+lab robots.
+
+% =============================================================================
+\section{Experimental Evaluation}\label{sec:eval}
+% =============================================================================
+
+\subsection{Scope of This Report's Evaluation}
+
+\textit{Attribution note.} The quantitative benchmark of the full system
+--- per-category detection mAP, multi-trial grasp success, 3D
+localization RMSE against a taped-grid ground truth, and end-to-end
+collection rate --- was owned and executed by my teammate \textbf{Sal},
+and the corresponding numbers, tables, and analysis are reported in Sal's
+individual report. My personal contribution to that evaluation was
+limited to (i)~collecting the classroom detection dataset used for
+training and held-out evaluation, and (ii)~deploying the trained
+YOLOv8n model to the OAK-D VPU (quantization, blob export, launch
+integration), plus the end-to-end integration/debugging needed to keep
+the evaluation runs repeatable. I therefore restrict this section to the qualitative,
+integration-level observations I made while developing the components
+of \S\ref{sec:approach}; the headline metrics for the system as a whole
+belong in Sal's report.
+
+\subsection{Datasets and Environments}
+
+\textbf{Indoor environment.} All experiments were conducted in a
+$\sim$5\,m~$\times$~8\,m Northeastern classroom. The floor is vinyl
+composite with sparse reflective patches; the walls include a
+floor-to-ceiling glass partition that is the main failure case for both
+the LiDAR (partial reflection) and the stereo depth (near-zero texture).
+
+\textbf{Training dataset (data collection: my contribution).} The
+YOLOv8n detector is fine-tuned from a
+TACO~\cite{proencca2020taco}-initialized checkpoint on a classroom
+capture. I recorded and staged the rosbag data collection runs that
+produced the training images: \texttt{data/trash\_20260228}
+(multi-object staging), \texttt{data/baseline\_20260309} (driving
+sweeps), and the \texttt{0417} classroom session used for hard-negative
+mining. Labelling and the training runs themselves were distributed
+across the team.
+
+\textbf{Model deployment (my contribution).} I retargeted the model from
+the original 80-class COCO output to the 7-class trash schema, reduced
+the input resolution to $320\times320$, and produced the OpenVINO/blob
+artefact that runs on the OAK-D VPU at 5 shaves. The relevant commits
+are \emph{``class number 80 $\rightarrow$ 7''},
+\emph{``update blob model and config''}, and
+\emph{``pipeline of collecting hard-negatives and merge training with
+0404 pt model''}.
+
+\subsection{Qualitative Observations from Integration}\label{sec:results}
+
+The following observations are what I personally verified during
+integration and pre-demo dry-runs. They are intentionally qualitative
+--- the quantitative Level~2 / partial-Level~3 metrics are Sal's.
+
+\textbf{Mapping (L1-A, integration check).} SLAM~Toolbox closed the
+loop correctly across the full classroom and an adjacent corridor
+segment, with no manual pose correction required. The \SI{0.08}{\meter}
+resolution / \SI{2}{\second} update interval tuning
+(\S\ref{sec:approach}) was necessary for this: at the default
+\SI{0.05}{\meter} / \SI{0.5}{\second} the laptop side fell behind the
+Pi's odometry stream over Wi-Fi and periodically discarded scans.
+Figure~\ref{fig:demo_slam} is the classroom SLAM screenshot I
+captured for the demo record. It documents the mapped classroom layout
+in RViz, with the robot pose and occupied structures visible enough to
+confirm that the map was usable for navigation during the run.
+
+\begin{figure}[t]
+    \centerline{\includegraphics[width=\columnwidth]{figures/classroom.png}}
+    \caption{Classroom SLAM screenshot from the classroom run. It shows
+    the robot localized in a usable occupancy map during the demo.}
+    \label{fig:demo_slam}
+\end{figure}
+
+\textbf{Waypoint navigation (L1-B).} Four-waypoint autonomous traversals
+ran without collisions during integration tests. The only recurring
+event was a replan near the glass partition, which disappears after I
+added a forced costmap-inflation region around the known glass line in
+the static map. This is a workaround, not a fix---see
+\S\ref{sec:limits}.
+
+\textbf{End-to-end collect-and-dock (L2-A, my observations).} In the
+end-to-end runs I personally conducted while debugging the state
+machine, the robot reliably completed
+\texttt{EXPLORE}$\rightarrow$\texttt{APPROACH}$\rightarrow$\texttt{PICK\_UP}$\rightarrow$\texttt{DEPOSIT}
+on rigid objects (cans, bottles) and reliably executed the
+battery-triggered \texttt{DOCK} transition every time it was exercised.
+The state-machine failure modes I observed and fixed were: (i)~early
+goal-cancel when a detection briefly passed through the lower-right
+quadrant (fixed with the temporal-stability filter), (ii)~overshoot on
+\texttt{APPROACH} when the target was first detected late
+(fixed with the distance-based velocity taper), and (iii)~false
+\texttt{PICK\_UP} entry on oversized bounding boxes corresponding to
+furniture (fixed with the 20\% bounding-box-area cap). Per-trial counts,
+cycle times, and category-level grasp success are in Sal's report.
+For the showcase run, I also fixed the gripper failure that showed up on
+consecutive pickups by reinitializing the gripper mode/torque path and
+holding the close PWM briefly before lifting, so the second and later
+pickup attempts no longer stalled at the pinch step.
+Figure~\ref{fig:demo_pickup} captures the final manipulation loop. It
+shows the robot approach, grasp, lift, and deposit sequence completed in
+one continuous run.
+
+\begin{figure}[t]
+    \centerline{\includegraphics[width=\columnwidth]{figures/end2end.png}}
+    \caption{End-to-end pickup screenshot from the final collect-and-dock
+    sequence. It documents the complete manipulation pipeline rather than
+    navigation or perception alone.}
+    \label{fig:demo_pickup}
+\end{figure}
+
+\textbf{3D localization (spatial\_calculator).} During integration I
+compared the \texttt{spatial\_calculator} output against tape-measured
+positions for a handful of placements while debugging the camera
+extrinsics. Before the extrinsics calibration
+(\S\ref{sec:depthscan}), the XY position drifted by up to
+\SI{8}{\centi\meter} at \SI{1}{\meter} range; after calibration, errors
+dropped below the arm's ${\sim}\SI{3}{\centi\meter}$ tolerance for all
+placements I tested. The rigorous RMSE measurement is Sal's.
+
+\textbf{Detection deployment (qualitative).} The VPU-resident YOLO model
+runs at its advertised rate without contending for host CPU, which is
+what originally motivated the choice of the OAK-D. Qualitatively, on
+the held-out classroom frames I inspected during deployment, the
+detector is reliable on cans, bottles, and cups, and noticeably weaker
+on flat items such as lids where the floor reflection blends with the
+object. The formal per-class mAP is in Sal's report.
+
+\subsection{Analysis and Discussion}
+
+The two recurring, qualitative issues I ran into during integration
+were the glass partition and the Pi compute budget.
+
+The glass partition returns partial reflections to the LiDAR, which
+SLAM misinterprets as small free-space wedges; the global costmap
+sometimes plans through the glass until the robot bumps. Forcing a
+costmap-inflation region around the known glass line in the static map
+is a demo-grade workaround; a principled fix would require a
+reflector-aware measurement model in SLAM~Toolbox, which is out of
+scope here.
+Figure~\ref{fig:demo_glass} captures the glass-wall avoidance case I
+used to document the workaround. It shows the costmap or navigation view
+with the glass wall inflated or bypassed, rather than treated as free
+space.
+
+\begin{figure}[t]
+    \centerline{\includegraphics[width=\columnwidth]{figures/glasswall.png}}
+    \caption{Glass-wall avoidance screenshot from the navigation demo. It
+    shows the robot routing around the known reflective boundary instead
+    of driving into it.}
+    \label{fig:demo_glass}
+\end{figure}
+
+The hybrid Pi + Laptop split was non-negotiable. Early single-Pi
+configurations produced sustained control-loop lag and Nav2
+deadline-missed warnings when the camera and arm driver were active at
+the same time. Moving SLAM, Nav2, and the mission controller to the
+laptop, paired with the staged topic-based launch gates, produced a
+deterministic start-up sequence across both machines and freed the Pi
+to focus on the sensor drivers and VPU pipeline.
+
+% =============================================================================
+\section{Project Outcomes and Impact}\label{sec:outcomes}
+% =============================================================================
+
+The project reached a working Level~2 demonstration---autonomous
+end-to-end trash collection with low-battery docking---in a real
+classroom environment. The formal per-trial success rates and
+per-category breakdowns are reported in Sal's individual write-up; the
+system-level artefacts I delivered (the detection model deployed on the
+OAK-D VPU, the 3D-localization pipeline, the hybrid launch
+infrastructure, and the custom \texttt{PickUp} action) are reusable for
+any future TurtleBot~4 + OAK-D + X-series-arm project at Northeastern
+and are released in the project repository. Relative to the original
+proposal, the main scope change was the introduction of the Pi/Laptop
+split, which the proposal had listed only as a ``laptop as backup''
+option. In practice, the hybrid split is the production configuration
+and the single-machine fallback is used only for offline bag replay.
+
+Practical impact beyond the class project is modest but real: the
+combination of on-device perception on a commodity VPU, SLAM and Nav2
+tuned for edge compute, and a staged multi-machine launch is exactly
+what a classroom or office trash-collection service robot would need, and
+the artefacts here would be a reasonable starting point for a capstone
+or undergraduate research project.
+
+% =============================================================================
+\section{Lessons Learned}\label{sec:lessons}
+% =============================================================================
+
+\begin{itemize}
+    \item \textbf{Calibration is more important than modeling.} The
+    ``white line bug'' in the costmap was a calibration artifact, not an
+    algorithm failure. Two days of debugging in SLAM/Nav2 parameters
+    turned out to be a \ang{3} error in the camera bracket. Building the
+    extrinsics calibration tool and baking the result into the URDF
+    removed an entire class of subsequent bugs.
+    \item \textbf{Topic-based gates beat fixed timers.} The early
+    \texttt{TimerAction}-based launch was sensitive to Pi CPU jitter and
+    Create~3 boot time. Replacing those fixed delays with topic checks
+    and short readiness windows made launch reproducible on both the Pi
+    and the laptop.
+    \item \textbf{Build a fixed-map demo early.} Debugging the pickup
+    pipeline under live SLAM was painful because every bug could be
+    ``SLAM drifted'' rather than ``arm misbehaved.'' The
+    \texttt{demo\_patrol} + \texttt{blank\_map} path gave reproducible
+    trajectories and cut iteration time dramatically.
+    \item \textbf{Default Nav2 launch is not a library.} Nav2's
+    \texttt{navigation\_launch.py} hard-codes its lifecycle list and
+    ignores \texttt{lifecycle\_manager}'s YAML, so any custom-topology
+    project needs to wrap it. I wish we had known this a week earlier.
+    \item \textbf{Plan for the gripper.} The project was bottlenecked at
+    the end by the stock PX100 parallel gripper being a poor match for
+    deformable trash. A compliant-finger design should have been week
+    one, not week six.
+\end{itemize}
+
+% =============================================================================
+\section{Limitations and Future Work}\label{sec:limits}
+% =============================================================================
+
+The main current limitations are:
+\begin{itemize}
+    \item \textbf{Reflective surface handling.} Both stereo depth and 2D
+    LiDAR degrade badly on glass and polished metal. A reflector-aware
+    measurement model for SLAM Toolbox (e.g., intensity-based outlier
+    rejection) and RGB-verification of stereo depth are natural
+    extensions.
+    \item \textbf{Gripper ergonomics.} Compliant 3D-printed fingers with a
+    vacuum or soft pad would likely push the grasp-success rate past the
+    Level~3 target without requiring a larger arm.
+    \item \textbf{Payload.} The PX100's \SI{50}{\gram} payload rules out
+    most interesting outdoor trash (full cans, larger bottles). Swapping
+    to a WidowX 200 or ViperX 250 would open the workspace without
+    changing the rest of the stack.
+    \item \textbf{Learning-based approach.} The temporal-stability filter
+    and lower-right-cancellation heuristics in the state machine are
+    hand-tuned. A small learned policy over the 5-second rolling window
+    of detections would generalize better across objects.
+    \item \textbf{Full Level~3 evaluation.} We measured partial
+    Level~3 metrics; a complete 5-category $\times$ 20-trial evaluation
+    with full per-category ablations is the obvious next step.
+\end{itemize}
+
+% =============================================================================
+\section{Conclusion}\label{sec:conclusion}
+% =============================================================================
+
+We built and demonstrated an autonomous indoor trash collection system
+on an edge platform, integrating on-device YOLOv8n perception, stereo-based
+metric 3D~localization, 2D~LiDAR SLAM with Nav2, and a custom
+\texttt{PickUp} action on a PincherX~100 arm. A hybrid Pi + Laptop
+deployment with topic-based launch gates resolved the compute contention
+that prevented a single-Pi configuration from meeting Nav2 deadlines.
+The author's contributions---the \texttt{spatial\_calculator} 3D-lift
+package, the mission state machine, the camera-extrinsics calibration
+flow, the depth-to-scan fusion, the custom Nav2 launch wrapper, and the
+hybrid launch infrastructure, together with classroom data collection
+and OAK-D blob deployment for the detector---brought the project from a
+single-machine prototype to a reproducible Level~2 demonstration. I also
+ported the PX100 control stack and \texttt{explore\_lite} from their
+upstream ROS~1 codebases to ROS~2~Jazzy using Cursor, which was a key part
+of making the final system usable on our hardware.
+Quantitative benchmarks for the full system (per-category detection
+mAP, grasp success, end-to-end collection rate) were conducted by
+teammate Sal and appear in Sal's individual report.
+
+% =============================================================================
+% References
+% =============================================================================
+\begin{thebibliography}{10}
+
+\bibitem{macenski2022}
+S.~Macenski, T.~Foote, B.~Gerkey, C.~Lalancette, and W.~Woodall,
+``Robot Operating System 2: Design, architecture, and uses in the wild,''
+\textit{Science Robotics}, vol.~7, no.~66, 2022.
+
+\bibitem{macenski2020}
+S.~Macenski, F.~Mart\'{i}n, R.~White, and J.~G.~Clavero, ``The Marathon 2:
+A navigation system,'' in \textit{Proc.\ IEEE/RSJ Int.\ Conf.\ Intelligent
+Robots and Systems (IROS)}, 2020.
+
+\bibitem{jocher2023}
+G.~Jocher, A.~Chaurasia, and J.~Qiu, ``Ultralytics YOLO,'' 2023.
+[Online]. Available: \url{https://github.com/ultralytics/ultralytics}
+
+\bibitem{rusu2011}
+R.~B.~Rusu and S.~Cousins, ``3D is here: Point Cloud Library (PCL),''
+in \textit{Proc.\ IEEE Int.\ Conf.\ Robotics and Automation (ICRA)}, 2011.
+
+\bibitem{luxonis2024}
+Luxonis, ``DepthAI hardware and software documentation,'' 2024.
+[Online]. Available: \url{https://docs.luxonis.com/}
+
+\bibitem{clearpath2024}
+Clearpath Robotics and iRobot, ``TurtleBot~4 user manual,'' 2024.
+[Online]. Available:
+\url{https://turtlebot.github.io/turtlebot4-user-manual/}
+
+\bibitem{trossen2024}
+Trossen Robotics, ``Interbotix X-Series arm ROS~2 packages,'' 2024.
+[Online]. Available: \url{https://docs.trossenrobotics.com/}
+
+\bibitem{proencca2020taco}
+P.~F.~Proen\c{c}a and P.~Sim\~oes, ``TACO: Trash Annotations in Context
+for Litter Detection,'' \textit{arXiv:2003.06975}, 2020.
+
+\end{thebibliography}
+
+\appendices
+
+\section{Repository and Deliverables}
+
+The code, trained models, and bag files are available at:
+\begin{itemize}
+    \item Code: \url{https://github.com/sihechenneu/EECE5554-FinalProject}
+    \item System diagram: \texttt{docs/figures/architecture.png}
+    \item Demo bag: \texttt{data/baseline\_20260309/}
+    \item YOLOv8n weights: \texttt{src/visual/yolo\_trash/yolo\_trash/best\_7cls.pt}
+    \item On-device blob: \texttt{src/visual/oakd\_bringup/models/best\_7cls.blob}
+\end{itemize}
+
+\end{document}
