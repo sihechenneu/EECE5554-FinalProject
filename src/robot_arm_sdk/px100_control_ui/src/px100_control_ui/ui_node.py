@@ -8,6 +8,7 @@ enqueues commands that are processed by a timer callback.
 
 import json
 import queue
+import subprocess
 import threading
 from pathlib import Path
 
@@ -127,6 +128,21 @@ def create_app(static_folder: Path):
         ros_bridge.cmd_queue.put(('reboot_motors', cmd_type, name, bool(enable), bool(smart_reboot)))
         return jsonify({'ok': True})
 
+    @app.route('/api/launch_place', methods=['POST'])
+    def api_launch_place():
+        """Launch the pregrep_place node as a subprocess."""
+        if ros_bridge is None:
+            return jsonify({'error': 'ROS bridge not ready'}), 503
+        if getattr(ros_bridge, '_place_proc', None) is not None and ros_bridge._place_proc.poll() is None:
+            return jsonify({'error': 'Place sequence already running'}), 409
+        robot_name = getattr(ros_bridge, 'robot_name', 'px100')
+        proc = subprocess.Popen(
+            ['ros2', 'run', 'arm_planner', 'pregrep_place',
+             '--ros-args', '-r', f'__ns:=/{robot_name}'],
+        )
+        ros_bridge._place_proc = proc
+        return jsonify({'ok': True, 'pid': proc.pid})
+
     return app
 
 
@@ -145,6 +161,7 @@ class Px100ControlUINode(Node):
             self.ui_port = int(p_port.string_value) if p_port.string_value else 8080
         self.latest_joint_states = {}
         self.cmd_queue = queue.Queue()
+        self._place_proc = None  # subprocess from /api/launch_place (pregrep_place)
 
         ns = f'/{self.robot_name}'
         self.joint_states_sub = self.create_subscription(

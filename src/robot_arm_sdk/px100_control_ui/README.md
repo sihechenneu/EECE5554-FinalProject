@@ -53,8 +53,19 @@ source install/setup.bash
 ## UI features
 
 - **Connection**: Status and torque enable toggle (arm + gripper).
-- **Joint control**: Sliders for waist, shoulder, elbow, wrist_angle, gripper (values in radians). Use **Move arm** to send all arm joints; **Move gripper** to send the gripper only.
-- **Preset poses**: **Sleep**, **Home**, **Ready** — set sliders and send commands in one click.
+- **Joint control**: Arrow buttons for waist, shoulder, elbow, wrist_angle (values in radians). Press-and-hold for continuous movement with acceleration.
+- **Gripper**: Open / Close / Reboot buttons.
+- **Preset poses**: **Sleep**, **Home**, **Ready**, **Pre-Grep** — set joints in one click.
+- **Place**: Launches the automated place sequence (Lift → Rotate → PlaceHigh → Release → Home).
+
+## Pick-and-Place Demo
+
+With the arm driver and UI already running:
+
+1. Click **Pre-Grep** — arm moves to the grab-ready pose
+2. Use the **arrow buttons** to fine-tune position over the object
+3. Click **Close gripper** — grab the object
+4. Click **Place** — arm lifts, rotates to bin, releases, and returns home
 
 ## Parameters
 

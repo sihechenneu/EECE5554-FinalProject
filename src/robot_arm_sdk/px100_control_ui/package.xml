@@ -13,6 +13,8 @@
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <!-- Place button spawns: ros2 run arm_planner pregrep_place -->
+  <exec_depend>arm_planner</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>
