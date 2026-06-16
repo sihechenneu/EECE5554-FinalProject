@@ -3,7 +3,7 @@
 Laptop-side launch: compute-bound nodes.
 
 Waits for Pi-side topics (/odom, /scan) over the network, then starts
-SLAM → Nav2 → OAK-D spatial detections → mission + explore.
+fixed demo map or SLAM → Nav2 → OAK-D spatial detections → mission + explore.
 
 Pair with pi.launch.py on the Raspberry Pi.
 """
@@ -26,8 +26,10 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import PathJoinSubstitution
 
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -37,11 +39,17 @@ def generate_launch_description():
 
     _this_dir = os.path.dirname(os.path.realpath(__file__))
     _cfg = os.path.join(_this_dir, '..', 'config')
+    _maps = os.path.join(_this_dir, '..', 'maps')
 
     _custom_nav2_yaml = os.path.join(_cfg, 'nav2.yaml')
     _custom_slam_yaml = os.path.join(_cfg, 'slam.yaml')
+    _blank_map_yaml = os.path.join(_maps, 'blank_map.yaml')
 
     use_sim_time = LaunchConfiguration('use_sim_time', default='false')
+    demo_patrol = LaunchConfiguration('demo_patrol', default='true')
+    patrol_area_size = LaunchConfiguration('patrol_area_size', default='3.0')
+    patrol_area_center_x = LaunchConfiguration('patrol_area_center_x', default='1.5')
+    patrol_area_center_y = LaunchConfiguration('patrol_area_center_y', default='1.5')
 
     # ── Crash handler ─────────────────────────────────────────────────────
     CRASH_IGNORE_SUBSTRINGS = ['wait_for', 'tf2_echo']
@@ -76,9 +84,58 @@ def generate_launch_description():
         output='screen'
     )
 
-    # ── STAGE 2: SLAM ────────────────────────────────────────────────────
+    # ── STAGE 2: Map source ──────────────────────────────────────────────
+    fixed_map_actions = [
+        LogInfo(
+            msg='[laptop] Demo patrol enabled: starting fixed 3x3 map...',
+            condition=IfCondition(demo_patrol),
+        ),
+        Node(
+            package='core',
+            executable='static_map_publisher',
+            name='static_map_publisher',
+            output='screen',
+            parameters=[{
+                'use_sim_time': use_sim_time,
+                'yaml_filename': _blank_map_yaml,
+                'frame_id': 'map',
+                'publish_period': 1.0,
+            }],
+            condition=IfCondition(demo_patrol),
+        ),
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name='map_to_odom_static_tf',
+            output='screen',
+            arguments=[
+                '--x', '0.0',
+                '--y', '0.0',
+                '--z', '0.0',
+                '--roll', '0.0',
+                '--pitch', '0.0',
+                '--yaw', '0.0',
+                '--frame-id', 'map',
+                '--child-frame-id', 'odom',
+            ],
+            condition=IfCondition(demo_patrol),
+        ),
+    ]
+
+    wait_for_fixed_map = ExecuteProcess(
+        cmd=['/bin/bash', '-c',
+             'echo "[laptop] Waiting 3s for fixed map publisher..."; '
+             'sleep 3; '
+             'echo "[laptop] Fixed map publisher startup window complete."'],
+        output='screen',
+        condition=IfCondition(demo_patrol),
+    )
+
     slam_actions = [
-        LogInfo(msg='[laptop] Starting SLAM...'),
+        LogInfo(
+            msg='[laptop] Demo patrol disabled: starting SLAM...',
+            condition=UnlessCondition(demo_patrol),
+        ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
                 PathJoinSubstitution([pkg_tb4_nav, 'launch', 'slam.launch.py'])
@@ -88,10 +145,11 @@ def generate_launch_description():
                 ('sync', 'true'),
                 ('params', _custom_slam_yaml),
             ],
+            condition=UnlessCondition(demo_patrol),
         ),
     ]
 
-    wait_for_map = ExecuteProcess(
+    wait_for_slam_map = ExecuteProcess(
         cmd=['/bin/bash', '-c',
              'echo "[laptop] Ensuring slam_toolbox is active..."; '
              'sleep 3; '
@@ -102,7 +160,8 @@ def generate_launch_description():
              'while ! ros2 topic echo /map --once 2>/dev/null '
              '| grep -q "frame_id"; do sleep 2; done; '
              'echo "[laptop] /map is publishing!"'],
-        output='screen'
+        output='screen',
+        condition=UnlessCondition(demo_patrol),
     )
 
     # ── STAGE 3: Nav2 ────────────────────────────────────────────────────
@@ -171,6 +230,13 @@ def generate_launch_description():
             executable='mission_state_machine',
             name='mission_state_machine',
             output='screen',
+            parameters=[{
+                'demo_patrol_enabled': ParameterValue(demo_patrol, value_type=bool),
+                'patrol_area_center_x': ParameterValue(patrol_area_center_x, value_type=float),
+                'patrol_area_center_y': ParameterValue(patrol_area_center_y, value_type=float),
+                'patrol_area_size_x': ParameterValue(patrol_area_size, value_type=float),
+                'patrol_area_size_y': ParameterValue(patrol_area_size, value_type=float),
+            }],
         ),
         Node(
             package='core',
@@ -182,6 +248,7 @@ def generate_launch_description():
         ),
         TimerAction(
             period=15.0,
+            condition=UnlessCondition(demo_patrol),
             actions=[
                 LogInfo(msg='[laptop] Starting frontier explorer...'),
                 Node(
@@ -203,6 +270,26 @@ def generate_launch_description():
     ld = LaunchDescription([
         DeclareLaunchArgument('use_sim_time', default_value='false',
                               description='Use simulation (bag) clock'),
+        DeclareLaunchArgument(
+            'demo_patrol',
+            default_value='true',
+            description='Use bounded random patrol instead of frontier exploration',
+        ),
+        DeclareLaunchArgument(
+            'patrol_area_size',
+            default_value='3.0',
+            description='Side length in meters for the square bounded random patrol area',
+        ),
+        DeclareLaunchArgument(
+            'patrol_area_center_x',
+            default_value='1.5',
+            description='Map-frame x coordinate for the center of the demo patrol area',
+        ),
+        DeclareLaunchArgument(
+            'patrol_area_center_y',
+            default_value='1.5',
+            description='Map-frame y coordinate for the center of the demo patrol area',
+        ),
     ])
     ld.add_action(crash_handler)
     ld.add_action(LogInfo(msg='[laptop] ===== Laptop Launch: Compute Nodes ====='))
@@ -213,14 +300,20 @@ def generate_launch_description():
     ld.add_action(RegisterEventHandler(
         OnProcessExit(
             target_action=wait_for_odom,
-            on_exit=slam_actions + [wait_for_map]
+            on_exit=fixed_map_actions + [wait_for_fixed_map] + slam_actions + [wait_for_slam_map]
         )
     ))
 
-    # Stage 2 → 3
+    # Stage 2 → 3 (either fixed-map path or SLAM path — whichever ran fires Nav2)
     ld.add_action(RegisterEventHandler(
         OnProcessExit(
-            target_action=wait_for_map,
+            target_action=wait_for_fixed_map,
+            on_exit=nav2_actions + [wait_for_nav2]
+        )
+    ))
+    ld.add_action(RegisterEventHandler(
+        OnProcessExit(
+            target_action=wait_for_slam_map,
             on_exit=nav2_actions + [wait_for_nav2]
         )
     ))
